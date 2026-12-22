@@ -1,7 +1,7 @@
 bl_info = {
     "name": "GakumasMI",
     "author": "GakumasMI",
-    "version": (1, 8, 1),
+    "version": (1, 10, 0),
     "blender": (4, 2, 0),
     "location": "3D 视图 > 侧边栏 > GakumasMI",
     "description": "学园偶像大师换装/换发 mod 制作：目标参照 → 作者模型 → 材质 → 骨架物理 → 检查并导出 AB bundle",
@@ -12,10 +12,10 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from pathlib import Path
 
-from . import core, operators, ui
+from . import core, operators, ui, studio, library
 
 
-CLASSES = operators.CLASSES + ui.CLASSES
+CLASSES = operators.CLASSES + library.CLASSES + studio.CLASSES + ui.CLASSES
 
 
 def _material_class_items():
@@ -27,14 +27,6 @@ def _material_class_items():
     order = ["skin", "cloth", "leather_shoe", "leather_plastic", "metal", "hair", "neutral"]
     keys = [k for k in order if k in presets] + [k for k in presets if k not in order]
     return [(k, presets[k].get("label", k), presets[k].get("confidence", "")) for k in keys]
-
-
-def _default_profile_dir():
-    bundled = Path(__file__).resolve().parent / "profiles" / "atbm-cstm-0140"
-    if bundled.is_dir():
-        return str(bundled)
-    development = Path(__file__).resolve().parents[1] / "profiles" / "atbm-cstm-0140"
-    return str(development) if development.is_dir() else ""
 
 
 def _default_body_json_dir():
@@ -50,6 +42,9 @@ def _default_body_json_dir():
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    studio.register()
+    from . import base_builder
+    base_builder.register()
     # 工作流状态只控制界面显示；项目数据仍分别保存在 Scene / Object / Material 上。
     bpy.types.Scene.gmi_allow_undecided = BoolProperty(
         name="允许未决定的骨导出",
@@ -65,22 +60,13 @@ def register():
         name="制作阶段",
         description="一次只显示一个阶段；切换阶段不会丢失已经填写的内容",
         items=[
-            ("TARGET", "1 目标", "建立被替换目标的配置档并导入参考模型"),
+            ("TARGET", "1 目标", "从资源库选择目标并导入参考模型"),
             ("MODEL", "2 模型", "指定并检查要导出的作者网格"),
             ("MATERIAL", "3 材质", "配置贴图、材质类型与描边"),
             ("RIG", "4 骨架", "处理骨骼映射、装饰物理与对齐问题"),
             ("EXPORT", "5 导出", "集中预检并打包最终 bundle"),
         ],
         default="TARGET",
-    )
-    bpy.types.Scene.gmi_target_source = EnumProperty(
-        name="目标来源",
-        description="第一次制作从抓帧建立配置档；已有配置档时直接复用",
-        items=[
-            ("CAPTURE", "从抓帧新建", "从 3DMigoto 抓帧和 AssetStudio JSON 建立完整配置档"),
-            ("PROFILE", "使用已有配置档", "跳过抓帧解析，直接导入现有配置档的参考模型与骨架"),
-        ],
-        default="CAPTURE",
     )
     bpy.types.Scene.gmi_author_object = bpy.props.PointerProperty(
         name="作者模型",
@@ -90,37 +76,21 @@ def register():
                     "不再依赖当时碰巧激活了谁",
     )
     bpy.types.Scene.gmi_profile_dir = StringProperty(
-        name="配置档目录", subtype="DIR_PATH", default=_default_profile_dir(),
-        description="配置档（profile）记录被替换目标的注入信息、参考网格与逆蒙皮算子，"
-                    "之后每一步都围绕它工作。步骤①生成后自动填写；已有配置档可直接填这里跳过生成",
-    )
-    bpy.types.Scene.gmi_capture_dir = StringProperty(
-        name="抓帧目录", subtype="DIR_PATH",
-        description="3DMigoto 帧分析（F8）生成的 FrameAnalysis-* 文件夹。"
-                    "抓帧时让目标角色在游戏里穿上要被替换的服装/发型。"
-                    "留空时使用配置档中记录的抓帧路径",
-    )
-    bpy.types.Scene.gmi_extract_output_dir = StringProperty(
-        name="新配置档输出", subtype="DIR_PATH",
-        description="可选。留空时写入抓帧目录下的 GakumasMI-profile。"
-                    "建议生成后把配置档移出游戏目录保存，抓帧文件夹被清理时配置档会一并丢失",
+        name="旧工程参考路径", subtype="DIR_PATH", default="", options={"HIDDEN"},
     )
     bpy.types.Scene.gmi_body_json_library_dir = StringProperty(
         name="网格 JSON 资源库", subtype="DIR_PATH", default=_default_body_json_dir(),
         description="AssetStudio 批量导出的游戏网格 JSON 目录（tools/export_all_body_json.py 生成）。"
                     "身体需要 Geo_Body.json；发型需要同一批 _hair 包的 Geo_Hair.json 与 Geo_HairProp.json。"
-                    "用于把抓帧数据补全成带权重、骨架和逆算子的完整配置档",
+        "直接读取原版网格、权重和骨架",
     )
+    bpy.types.Scene.gmi_character_filter = StringProperty(
+        name="角色代号", search=library.character_search, update=library.filter_changed,
+        description="按角色筛选下方资源建议，如 hski。清空显示所有角色")
     bpy.types.Scene.gmi_body_resource = StringProperty(
-        name="目标资源（可选）", default="",
-        description="在资源库里消歧用：填角色代号（如 hski）或完整资源名"
-                    "（如 mdl_chr_hski-cstm-0000_body）。留空时按抓帧顶点数自动匹配，"
-                    "多个候选撞车时才需要填",
-    )
-    bpy.types.Scene.gmi_extract_draw = IntProperty(
-        name="主 Draw", default=0, min=0,
-        description="0 = 按顶点布局自动打分选择。自动选错（生成的参考模型不是目标网格）时，"
-                    "填 3DMigoto 左上角显示的 Draw 编号强制指定",
+        search=library.resource_search,
+        name="目标资源", default="",
+        description="从列表选择完整资源名，如 mdl_chr_hmsz-cstm-0167_body",
     )
     bpy.types.Scene.gmi_output_dir = StringProperty(
         name="输出目录", subtype="DIR_PATH",
@@ -128,7 +98,7 @@ def register():
     )
     bpy.types.Scene.gmi_bundle_template = StringProperty(
         name="模板目录", subtype="DIR_PATH",
-        description="网盘素材包里的 templates 目录。用哪个模板由配置档的目标资源名决定，"
+        description="网盘素材包里的 templates 目录。用哪个模板由目标的目标资源名决定，"
                     "插件自己找，不用你从几百个文件里挑。"
                     "只拿到单个模板文件时，也可以直接把那个 .bundle 填进来。"
                     "留空则只导出 bundle 源",
@@ -153,7 +123,7 @@ def register():
              "替换 Geo_Hair；配套发饰 Geo_HairProp 可选制作——「发饰对象」留空则只换发型、"
              "保留原发饰，选上发饰则两个 renderer 合并为一个完整包"),
         ],
-        default="body",
+        default="body", update=library.component_changed,
     )
     bpy.types.Scene.gmi_source_mesh_json = StringProperty(
         name="原模型 JSON", subtype="FILE_PATH",
@@ -165,8 +135,8 @@ def register():
     )
     bpy.types.Scene.gmi_bone_remap_file = StringProperty(
         name="骨骼映射", subtype="FILE_PATH",
-        description="可选 JSON 映射表 {作者骨名: 配置档骨名}。"
-                    "作者模型带配置档没有的辅助骨/物理骨时，把这些骨的权重并到指定主骨",
+        description="可选 JSON 映射表 {作者骨名: 目标骨名}。"
+                    "作者模型带目标没有的辅助骨/物理骨时，把这些骨的权重并到指定主骨",
     )
     bpy.types.Scene.gmi_physics_override_file = StringProperty(
         name="装饰物理覆盖", subtype="FILE_PATH",
@@ -210,8 +180,8 @@ def register():
     )
     bpy.types.Scene.gmi_unmapped_bone_fallback = StringProperty(
         name="未映射骨骼兜底", default="",
-        description="可选配置档骨名，一般填 Hips。MMD 等外部模型常有顶点权重残留在控制骨/物理骨上，"
-                    "导出报「顶点没有可导出的配置档兼容权重」时启用：未映射的权重归到该骨。"
+        description="可选目标骨名，一般填 Hips。MMD 等外部模型常有顶点权重残留在控制骨/物理骨上，"
+                    "导出报「顶点没有可导出的目标兼容权重」时启用：未映射的权重归到该骨。"
                     "留空=严格校验，遇到未知骨直接报错；受影响顶点很多时应回去修权重而不是靠兜底",
     )
     bpy.types.Scene.gmi_base_color_file = StringProperty(
@@ -222,13 +192,12 @@ def register():
     )
     bpy.types.Scene.gmi_hair_use_base_alpha = BoolProperty(
         name="使用 t0.A 发丝覆盖率", default=True,
-        description="仅发型生效。默认保留作者 Alpha，用于刘海眉眼透出；关闭时 PNG 转 DDS 会把"
-                    "t0.A 归零。现成 DDS 不会被重写，请自行确认其 Alpha",
+        description="默认保留发型 Alpha，用于眉眼透出。关闭后仅把导出副本的 t0.A 清零。",
     )
     bpy.types.Scene.gmi_packed_mask_file = StringProperty(
         name="混合遮罩 t1", subtype="FILE_PATH",
         description="线性打包遮罩：R=toon 阴影阈值 / G=光滑度 / B=金属度 / "
-                    "A=镜面/间接/HHL 可见性。当前不替换 hair t6，发型安全预设把 A 归零。"
+                    "A=镜面/间接/HHL 可见性。启用 t6 时配套制作 A 遮罩。"
                     "没有现成图就留空，用下方「按材质生成 t1/t4 并校准肤色」",
     )
     bpy.types.Scene.gmi_shade_color_file = StringProperty(
@@ -293,44 +262,21 @@ def register():
         description="t1/t4 留空时自动绑定中性贴图，防止游戏原版遮罩/阴影叠在新贴图上"
                     "（身体与发型使用不同的中性常量）。建议保持开启",
     )
-    bpy.types.Scene.gmi_outline_width_mode = EnumProperty(
-        name="描边宽度",
-        description="描边线条的粗细来源（写进顶点 COLOR，游戏描边 pass 读取）",
-        items=[
-            ("KEEP", "正常描边", "全网格正常描边"),
-            ("RISK_ONLY", "仅安全顶点", "只关闭高风险 / GMI_NO_OUTLINE 顶点的描边，掩盖传权瑕疵"),
-            ("DISABLE_ALL", "关闭", "全网格无描边"),
-        ],
-        default="KEEP",
-    )
     bpy.types.Scene.gmi_vertex_color_mode = EnumProperty(
-        name="描边颜色",
+        name="描边模式",
         description="描边颜色的来源。游戏描边读顶点 COLOR，新网格必须由插件写入——"
                     "缺 COLOR 会被默认白色冲掉，描边直接消失",
         items=[
-            ("BASECOLOR", "取自基础色", "逐顶点从 t0 采样生成描边色，复刻原版观感（需要阶段 3 已填 t0）"),
-            ("MATERIAL_PRESET", "按材质预设", "按材质槽类型用预设描边色（布料/皮肤/金属…）"),
+            # 原来基础色拟合占用编号 0，保持后面各项的存档编号。
+            ("NATIVE", "优先保留原版数据", "完整原版身体沿用逐点 COLOR 和切线。外模使用材质预设，并参考相近表面的描边宽度和方向"),
+            ("MATERIAL_PRESET", "仅材质预设", "按材质槽使用预设颜色和宽度，不迁移原版描边"),
             ("CONSTANT_BLACK", "黑色常量", "全部描边统一纯黑，最保守"),
             ("SOURCE", "沿用源模型顶点色",
              "逐顶点原样用网格自带的 COLOR。给已经把描边语义处理好的源用（IP 源跑过 "
              "tools/process_ip_geo_body.py 就是这种）——别的模式按材质槽写常量，"
              "同一个槽里的皮肤和布料会拿到同一行 ramp"),
         ],
-        default="BASECOLOR",
-    )
-    bpy.types.Scene.gmi_hair_outline_tier = EnumProperty(
-        name="发型描边色档",
-        description="COLOR 的 R 字节和 G 高位既是描边色也选发型着色的 LUT 行。"
-                    "发型不换色、或只是在原版发型上加发饰时选「沿用参照」；"
-                    "换成别的发色才按明度选常量档，进游戏后描边偏亮就换更暗一档，宁小勿大",
-        items=[
-            ("REFERENCE", "沿用参照(推荐)", "整套 COLOR 按最近参照顶点拷贝，原版发型的着色行和描边一个字节都不改"),
-            ("DARK", "深色发(蓝紫/黑褐)", "nibble (0,0,1)，实测自蓝紫发"),
-            ("PINK", "粉/红发", "nibble (1,0,0)，实测自粉发"),
-            ("BLONDE", "金/浅色发", "nibble (4,2,1)，实测自金发"),
-            ("BLACK", "纯黑描边", "nibble (0,0,0)，最保守"),
-        ],
-        default="REFERENCE",
+        default="NATIVE",
     )
     bpy.types.Scene.gmi_skin_calibrate = BoolProperty(
         name="肤色对齐原版", default=True,
@@ -361,7 +307,7 @@ def register():
         items=[
             ("OPAQUE", "不透明", "普通身体路径；投影/遮挡/描边最稳定，默认选这个"),
             ("NATIVE_CO", "原生co", "borrow 游戏原生 m_bdyco 的 shader/state 画镂空半透明。"
-             "判断标准：该材质贴图的实际 UV 足迹里透明像素多才需要；需要配置档含第二材质段"),
+             "判断标准：该材质贴图的实际 UV 足迹里透明像素多才需要；需要目标含第二材质段"),
             ("GMI_TRANSPARENT", "自建半透明", "runtime 每帧烘出当前姿态，在景深之后补画真半透明，"
              "镜子里也会画；遮挡用原生深度，光照跟随场景灯光和阴影色。"
              "边界：没有阴影贴图和环境高光、多层纱重叠处透明度会叠加"),
@@ -399,15 +345,21 @@ def register():
         name="作者", default="作者",
         description="显示在 Mod 管理器里的作者名",
     )
+    bpy.app.handlers.load_post.append(library.apply_defaults)
+    library.apply_defaults()
 
 
 def unregister():
+    bpy.app.handlers.load_post.remove(library.apply_defaults)
+    library.clear_cache()
+    from . import base_builder
+    base_builder.unregister()
+    studio.unregister()
     for name in (
-        "gmi_workflow_stage", "gmi_target_source", "gmi_author_object",
-        "gmi_profile_dir", "gmi_capture_dir", "gmi_extract_output_dir",
-        "gmi_body_json_library_dir", "gmi_body_resource",
-        "gmi_extract_draw", "gmi_output_dir", "gmi_bundle_template", "gmi_bundle_python", "gmi_component_id",
-        "gmi_source_mesh_json", "gmi_skeleton_json", "gmi_bone_remap_file",
+        "gmi_workflow_stage", "gmi_author_object", "gmi_profile_dir",
+        "gmi_body_json_library_dir", "gmi_body_resource", "gmi_character_filter",
+        "gmi_output_dir", "gmi_bundle_template", "gmi_bundle_python", "gmi_component_id",
+        "gmi_source_mesh_json", "gmi_skeleton_json", "gmi_bone_remap_file", "gmi_physics_override_file",
         "gmi_source_rig", "gmi_bone_map", "gmi_bone_map_index", "gmi_bone_map_only_undecided", "gmi_bone_targets",
         "gmi_unmapped_bone_fallback", "gmi_rig_report",
         "gmi_package_id",
@@ -416,8 +368,7 @@ def unregister():
         "gmi_hairprop_base_color_file", "gmi_hairprop_packed_mask_file", "gmi_hairprop_shade_color_file",
         "gmi_t1_r_file", "gmi_t1_g_file", "gmi_t1_b_file", "gmi_t1_a_file",
         "gmi_opacity_texture_file", "gmi_opacity_packed_mask_file", "gmi_opacity_shade_color_file",
-        "gmi_neutral_material", "gmi_outline_width_mode", "gmi_vertex_color_mode",
-        "gmi_hair_outline_tier",
+        "gmi_neutral_material", "gmi_vertex_color_mode",
         "gmi_form_shading", "gmi_form_strength", "gmi_skin_calibrate",
         "gmi_package_name", "gmi_author", ):
         if hasattr(bpy.types.Scene, name):

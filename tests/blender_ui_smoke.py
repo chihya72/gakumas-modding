@@ -1,6 +1,7 @@
 import json
 import re
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,10 @@ sys.path.insert(0, str(ROOT))
 
 import gakumas_mi
 from gakumas_mi import core, operators, ui
+
+assert operators._is_bone_group("GMI_0181_LeftFrontSkirt1_S")
+assert operators._is_bone_group("GMI_casl-0002_LeftArmSleeve1_S")
+assert not operators._is_bone_group("GMI_NO_OUTLINE")
 
 
 class FakeLayout:
@@ -55,6 +60,11 @@ class FakeLayout:
         return self
 
 
+class DefaultLayout(FakeLayout):
+    def panel(self, key, default_closed=False):
+        return self, None if default_closed else self
+
+
 gakumas_mi.register()
 try:
     component = bpy.types.Scene.bl_rna.properties["gmi_component_id"]
@@ -62,17 +72,29 @@ try:
     workflow = bpy.types.Scene.bl_rna.properties["gmi_workflow_stage"]
     assert [item.identifier for item in workflow.enum_items] == [
         "TARGET", "MODEL", "MATERIAL", "RIG", "EXPORT"]
-    target_source = bpy.types.Scene.bl_rna.properties["gmi_target_source"]
-    assert [item.identifier for item in target_source.enum_items] == ["CAPTURE", "PROFILE"]
+    assert not hasattr(bpy.context.scene, "gmi_target_source")
+    assert not hasattr(bpy.context.scene, "gmi_capture_dir")
     strategy = operators.GMI_bone_map_item.bl_rna.properties["strategy"]
     assert [item.identifier for item in strategy.enum_items] == [
         "auto", "rigid", "integrate", "follow_skirt", "follow_nearest", "native_driver",
         # bake / reject 只能追加在末尾：老 .blend 存的是枚举的**整数**下标
-        "bake", "reject",
+        "bake", "reject", "follow_named",
     ]
     legacy_strategy = bpy.context.scene.gmi_bone_map.add()
     legacy_strategy["strategy"] = 3
     assert legacy_strategy.strategy == "follow_skirt"
+    legacy_strategy["strategy"]=7
+    assert legacy_strategy.strategy=="reject"
+    legacy_strategy.source="ribbon"
+    legacy_strategy.members="ribbon\nskirt"
+    legacy_strategy.strategy="auto"
+    recipe=dict(physics={"ribbon":"follow:Hips","skirt":"integrate"},
+                swingCategories={"skirt":"skirt"},swingAnchors={"skirt":True})
+    assert operators.apply_recipe(bpy.context.scene,recipe)==(2,0)
+    result=operators.form_recipe(bpy.context.scene)
+    assert result["physics"]==recipe["physics"] and not result["bones"]
+    assert result["swingCategories"]==recipe["swingCategories"]
+    assert result["swingAnchors"]==recipe["swingAnchors"]
     bpy.context.scene.gmi_bone_map.clear()
     assert "panel" in bpy.types.UILayout.bl_rna.functions
 
@@ -84,15 +106,37 @@ try:
     assert not (icons - valid_icons), sorted(icons - valid_icons)
 
     scene = bpy.context.scene
+    library = gakumas_mi.library
+    root = ROOT.parent / "mod-workspace" / "libraries"
+    scene.gmi_resource_root = str(root)
+    assert Path(scene.gmi_body_json_library_dir) == root / "assetstudio-body-json"
+    assert Path(scene.gmi_bundle_template) == root / "templates"
+    if (root / "assetstudio-body-json" / "mdl_chr_atbm-cstm-0140_body").is_dir():
+        assert "atbm" in library.character_search(scene, bpy.context, "at")
+        scene.gmi_character_filter = "atbm"
+        choices = library.resource_search(scene, bpy.context, "0140")
+        assert "mdl_chr_atbm-cstm-0140_body" in choices
+        assert all(n.startswith("mdl_chr_atbm-") and "0140" in n for n in choices)
+        scene.gmi_body_resource = choices[0]
+        scene.gmi_character_filter = "hski"
+        assert not scene.gmi_body_resource
+        scene.gmi_character_filter = ""
+    scene.gmi_body_resource = "mdl_chr_atbm-cstm-0140_body"
+    scene.gmi_bundle_template = str(ROOT / "custom.bundle")
     scene.gmi_component_id = "hair"
-    scene.gmi_capture_dir = str(ROOT)
+    assert not scene.gmi_body_resource
+    assert Path(scene.gmi_body_json_library_dir) == root / "assetstudio-hair-json"
+    assert Path(scene.gmi_bundle_template) == ROOT / "custom.bundle"
+    scene.gmi_body_json_library_dir = str(root / "assetstudio-body-json")
+    assert library.mesh_problem(scene)
+    scene.gmi_resource_root = ""
+    scene.gmi_bundle_template = ""
     scene.gmi_body_json_library_dir = str(ROOT)
-    scene.gmi_extract_output_dir = str(ROOT / ".local" / "test-output" / "blender-ui-smoke")
     scene.gmi_body_resource = "mdl_chr_test-hair-0001_hair"
 
     # 五阶段只注册一个主面板；旧版三个巨型折叠子面板不能复活。
     assert ui.GMI_PT_main.is_registered
-    assert ui.CLASSES == (ui.GMI_UL_bone_map, ui.GMI_PT_main)
+    assert ui.CLASSES == (ui.GMI_OT_fix_issue, ui.GMI_UL_bone_map, ui.GMI_PT_main)
     assert not hasattr(ui, "GMI_PT_step_profile")
     init_source = (ROOT / "gakumas_mi" / "__init__.py").read_text(encoding="utf-8")
 
@@ -106,6 +150,32 @@ try:
     material = bpy.data.materials.new("GMI_UI_SmokeMaterial")
     mesh.materials.append(material)
     scene.gmi_author_object = author_obj
+
+    basic = DefaultLayout()
+    ui.draw_rig_step(basic, scene, bpy.context)
+    assert basic.operators == ["gmi.build_bone_map"]
+    assert not hasattr(scene,"gmi_auto_swing") and not hasattr(scene,"gmi_sleeve_preset")
+    assert "gmi_measure_motion" not in basic.properties
+    basic = DefaultLayout()
+    ui.draw_texture_step(basic, scene, bpy.context)
+    assert "gmi_base_color_file" in basic.properties
+    assert "gmi_hair_outline_tier" not in basic.properties
+    assert "gmi_outline_width_mode" not in basic.properties
+    assert not hasattr(scene, "gmi_hair_outline_tier")
+    assert "gmi_packed_mask_file" not in basic.properties
+    assert "gmi.bake_material_maps" in basic.operators
+    for name in ("Hips", "ribbon_a", "ribbon_b"):
+        bone = scene.gmi_bone_map.add()
+        bone.source = name
+        if name == "Hips":
+            bone.target = name
+    errors = [item for item in ui._export_issues(scene, bpy.context) if item[0] == "RIG"]
+    assert len(errors) == 1 and errors[0][2] == 1 and "2 组" in errors[0][1], errors
+    scene.gmi_workflow_stage = "EXPORT"
+    assert bpy.ops.gmi.fix_issue(stage="RIG", index=errors[0][2]) == {"FINISHED"}
+    assert scene.gmi_workflow_stage == "RIG" and scene.gmi_bone_map_index == 1
+    scene.gmi_bone_map.clear()
+    scene.gmi_bone_map_index = 0
 
     hair_layout = FakeLayout()
     ui.draw_profile_step(hair_layout, scene)
@@ -122,7 +192,7 @@ try:
     assert "gmi.build_bone_map" in hair_layout.operators
     assert "gmi.prepare_target" in hair_layout.operators
     assert "gmi.activate_author_object" in hair_layout.operators
-    assert "gmi_hairprop_base_color_file" in hair_layout.properties
+    assert "gmi_hairprop_base_color_file" not in hair_layout.properties
     assert "gmi_hair_use_base_alpha" in hair_layout.properties
     assert "gmi_opacity_texture_file" not in hair_layout.properties
 
@@ -138,6 +208,7 @@ try:
     scene.gmi_hairprop_object = prop_obj
     hairprop_layout = FakeLayout()
     ui.draw_texture_step(hairprop_layout, scene, bpy.context)
+    assert "gmi_hairprop_base_color_file" in hairprop_layout.properties
     list_ids = [list_id for list_id, _data in hairprop_layout.lists]
     assert "GMI_materials" in list_ids, list_ids
     assert "GMI_hairprop_materials" in list_ids, list_ids
@@ -146,6 +217,17 @@ try:
     scene.gmi_hairprop_object = None
 
     scene.gmi_component_id = "body"
+    basic = DefaultLayout()
+    ui.draw_texture_step(basic, scene, bpy.context)
+    # Body has one automatic pipeline. Preserve the saved enum numbers below.
+    assert "gmi_vertex_color_mode" not in basic.properties
+    assert "gmi_outline_width_mode" not in basic.properties
+    assert library.actor_code("秦谷美鈴") == library.actor_code("美铃") == "hmsz"
+    assert scene.gmi_vertex_color_mode == "NATIVE"
+    for number, mode in enumerate(("NATIVE", "MATERIAL_PRESET", "CONSTANT_BLACK", "SOURCE")):
+        scene["gmi_vertex_color_mode"] = number
+        assert scene.gmi_vertex_color_mode == mode
+    scene.gmi_vertex_color_mode = "NATIVE"
     body_layout = FakeLayout()
     ui.draw_texture_step(body_layout, scene, bpy.context)
     assert "gmi_opacity_texture_file" in body_layout.properties
@@ -156,7 +238,7 @@ try:
     hair_only_layout = FakeLayout()
     ui.draw_texture_step(hair_only_layout, scene, bpy.context)
     ui.draw_export_step(hair_only_layout, scene, bpy.context)
-    assert "gmi_hair_outline_tier" in hair_only_layout.properties
+    assert "gmi_hair_outline_tier" not in hair_only_layout.properties
     assert "gmi_vertex_color_mode" not in hair_only_layout.properties
 
     # Outline VS 只读 COLOR.B 低 nibble；关闭宽度不能破坏 B高或其它 packed 字段。
@@ -164,35 +246,10 @@ try:
     cleared = tuple(round(value * 255.0) for value in operators._clear_outline_width(packed))
     assert cleared == (0x12, 0x34, 0xA0, 0x9F), cleared
 
-    hints_result = {"vertexCounts": [1], "exact": {"vertexCount": 1}}
-    # 必须与 core.complete_inverse_skin_profile 的真实返回键一致——此前这里多造了一个
-    # 已删除的 operatorBytes，算子读它、测试喂它，KeyError 就一路溜到用户面前。
-    completion = {
-        "body": scene.gmi_body_resource,
-        "match": "exact",
-        "boneNaming": "skeleton",
-        "vertexCount": 1,
-        "weightedBoneCount": 1,
-        "activeBoneCount": 1,
-        "unobservableBones": [],
-    }
-    with (
-        patch.object(core, "body_json_vertex_hints", return_value=hints_result) as hints,
-        patch.object(core, "extract_profile_from_frame_dump"),
-        patch.object(core, "complete_inverse_skin_profile", return_value=completion),
-        patch.object(core, "merge_profile_component"),
-    ):
-        assert bpy.ops.gmi.build_full_profile() == {"FINISHED"}
-        assert {call.kwargs["mesh_name"] for call in hints.call_args_list} == {"Geo_Hair", "Geo_HairProp"}
-
-    frame_report = {"selected": {"draw": 1, "vertices": 1, "indices": 3}}
-    with (
-        patch.object(core, "body_json_vertex_hints", return_value=hints_result) as hints,
-        patch.object(core, "extract_profile_from_frame_dump", return_value=frame_report),
-        patch.object(operators, "_resolve_body_json_library", return_value={"body": scene.gmi_body_resource}),
-    ):
-        assert bpy.ops.gmi.extract_profile_from_frame_dump() == {"FINISHED"}
-        assert hints.call_args.kwargs["mesh_name"] == "Geo_Hair"
+    # 切换类型后必须重新选择目标，避免身体编号进入发型抓帧匹配。
+    assert not scene.gmi_body_resource
+    scene.gmi_body_resource = "mdl_chr_test-hair-0001_hair"
+    assert not hasattr(core, "extract_profile_from_frame_dump")
 
     # 骨骼映射表单的「部件类型」列：它决定新骨的摆动参数取原版哪一档、要不要建
     # ActorSwingChain，所以既要保证读得出来，也要保证只在「自建摇物链」时可点——
@@ -507,7 +564,7 @@ try:
     })
     ui.draw_rig_step(ruler_layout, scene, bpy.context)
     assert "gmi.report_rig_alignment" in ruler_layout.operators
-    assert "gmi.split_weight_from_neighbours" in ruler_layout.operators
+    assert "gmi.split_weight_from_neighbours" not in ruler_layout.operators
     assert "gmi.bake_rest_offset" in ruler_layout.operators
     export_layout = FakeLayout()
     ui.draw_export_step(export_layout, scene, bpy.context)

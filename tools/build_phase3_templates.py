@@ -243,7 +243,7 @@ def texture_candidates(asset_id: str, renderer: str, property_name: str) -> list
         tag = "hirco"
     else:
         tag = "hir"
-    suffix = {"baseColor": "col", "packedMask": "def", "shadeColor": "sdw"}[property_name]
+    suffix = {"baseColor": "col", "packedMask": "def", "shadeColor": "sdw", "highlight": "hhl"}[property_name]
     pattern = re.compile(rf"^t_chr_{re.escape(stem.rsplit('_', 1)[0])}_{tag}_{suffix}(?:_|\.)", re.IGNORECASE)
     return sorted(p for p in TEXTURE_ROOT.glob("*.png") if pattern.search(p.name))
 
@@ -305,7 +305,10 @@ def stage_item(kind: str, asset_id: str, source_dir: Path, package_dir: Path) ->
         })
         slot_count = len(spec["mesh"].get("m_SubMeshes") or [])
         for slot in range(slot_count):
-            for property_name, suffix in [("baseColor", "t0"), ("packedMask", "t1"), ("shadeColor", "t4")]:
+            properties = [("baseColor", "t0"), ("packedMask", "t1"), ("shadeColor", "t4")]
+            if renderer == "Geo_Hair" and slot == 0:
+                properties.append(("highlight", "t6"))
+            for property_name, suffix in properties:
                 filename = f"{renderer}_slot{slot}_{suffix}.png"
                 copy_texture(asset_id, renderer, property_name, package_dir / filename)
                 textures.append({

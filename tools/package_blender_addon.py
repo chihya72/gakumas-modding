@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Package the GakumasMI Blender add-on as an installable zip.
 
-The AssetStudio body JSON library is intentionally ignored by git because it is
-derived game data, but local release zips must include it so normal users do not
-have to select a separate JSON directory.
+Game-derived libraries are distributed separately.
 """
 
 from __future__ import annotations
@@ -16,12 +14,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ADDON_DIR = ROOT / "gakumas_mi"
-PROFILE_DIR = ROOT / "profiles"
 DIST_DIR = ROOT / "dist"
 
 _IGNORED_SUFFIXES = {".pyc", ".pyo"}
@@ -114,9 +112,21 @@ def package(output: Path | None = None, include_body_lib: bool = False,
             f"指定了 --with-body-lib，但找不到内置 Body JSON资源库：{body_lib}"
         )
 
-    vendor_dir = ADDON_DIR / "vendor"
-    if vendor_python:
+    if vendor_python == "windows311":
+        # Release CI runs on Linux. Resolve only binary wheels for Blender on Windows.
+        with tempfile.TemporaryDirectory(prefix="gmi-win311-") as tmp:
+            subprocess.run([sys.executable, "-m", "pip", "install", "--target", tmp,
+                            "--platform", "win_amd64", "--python-version", "3.11",
+                            "--implementation", "cp", "--abi", "cp311", "--no-compile",
+                            "--only-binary=:all:", *VENDOR_REQUIREMENTS], check=True)
+            return package(output, include_body_lib, Path(tmp))
+    vendor_dir = vendor_python if isinstance(vendor_python, Path) else ADDON_DIR / "vendor"
+    if isinstance(vendor_python, Path):
+        vendor_python = "existing"
+    if vendor_python and vendor_python != "existing":
         vendor_unitypy(vendor_python, vendor_dir)
+    if vendor_python == "existing" and not all((vendor_dir / k).is_dir() for k in ("UnityPy","PIL")):
+        raise FileNotFoundError("缺少内置打包器")
 
     version = _read_version()
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -146,7 +156,9 @@ def package(output: Path | None = None, include_body_lib: bool = False,
         # 这些是运行时**无条件读取**的数据文件，缺一个就在作者点导出时炸
         # FileNotFoundError。以前只在"存在时"添加 —— 干净 checkout 或漏 git add 会打出一个
         # "成功"的 ZIP，装上才发现功能没了。缺就直接失败。
-        for name in ("bone_remap_presets.json", "swing_presets.json", "driver_presets.json"):
+        for name in ("bone_remap_presets.json", "swing_presets.json", "driver_presets.json",
+                     "native_swing.py", "studio.py", "wardrobe.py", "render_fit.py", "library.py", "base_builder.py",
+                     "auto_outline.py","direction.npz","width.npz","ink.npz","width_visibility.dll"):
             path = ADDON_DIR / name
             if not path.is_file():
                 raise FileNotFoundError(
@@ -174,17 +186,14 @@ def package(output: Path | None = None, include_body_lib: bool = False,
         # vendor 模板补丁脚本进 addon：一键打包时插件 subprocess 调它（跑在作者的外部
         # Python 上，不是 Blender 自带 Python）。单一 git 源在 tools/，此处只做打包拷贝。
         patch_script = ROOT / "tools" / "patch_unity_bundle.py"
+        _add(ROOT / "tools" / "native_graft.py", Path("gakumas_mi") / "native_graft.py")
         if patch_script.is_file():
             _add(patch_script, Path("gakumas_mi") / "patch_unity_bundle.py")
+        _add(ROOT / "tools" / "verify_ab_package.py", Path("gakumas_mi") / "verify_ab_package.py")
         # 同理 vendor 绑定体检（导出前跑 AB 蒙皮姿势模拟）；它在 Blender 内被 import 执行。
         sanity_script = ROOT / "tools" / "simulate_ab_skinning.py"
         if sanity_script.is_file():
             _add(sanity_script, Path("gakumas_mi") / "simulate_ab_skinning.py")
-        if PROFILE_DIR.is_dir():
-            for path in _iter_files(PROFILE_DIR):
-                if path.name == "extraction-report.json":
-                    continue
-                _add(path, Path("gakumas_mi") / "profiles" / path.relative_to(PROFILE_DIR))
         if include_body_lib:
             for path in _iter_glob(body_lib):
                 _add(path, Path("gakumas_mi") / path.relative_to(ADDON_DIR))
@@ -192,7 +201,7 @@ def package(output: Path | None = None, include_body_lib: bool = False,
         # 上一次 --with-unitypy 留在盘上的残留不能悄悄混进"纯代码版"的 zip。
         if vendor_python:
             for path in _iter_glob(vendor_dir):
-                _add(path, Path("gakumas_mi") / path.relative_to(ADDON_DIR))
+                _add(path, Path("gakumas_mi") / "vendor" / path.relative_to(vendor_dir))
         elif vendor_dir.is_dir():
             print(f"提示：{vendor_dir} 是上次 --with-unitypy 的残留，这次没打进 zip")
 

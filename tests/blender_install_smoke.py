@@ -12,7 +12,7 @@ result = bpy.ops.preferences.addon_install(filepath=str(archive), overwrite=True
 assert result == {"FINISHED"}, result
 result = bpy.ops.preferences.addon_enable(module="gakumas_mi")
 assert result == {"FINISHED"}, result
-assert hasattr(bpy.types.Scene, "gmi_profile_dir")
-profile = Path(bpy.context.scene.gmi_profile_dir)
-assert (profile / "profile.json").is_file()
+assert not hasattr(bpy.types.Scene, "gmi_capture_dir")
+assert not bpy.context.scene.gmi_profile_dir
+assert hasattr(bpy.types.Scene, "gmi_body_resource")
 print("GMI_INSTALL_OK", bpy.app.version_string, archive.stat().st_size)

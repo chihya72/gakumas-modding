@@ -166,7 +166,6 @@ with tempfile.TemporaryDirectory(prefix="gmi-blender-e2e-") as tmp:
         scene.gmi_package_name = "Blender E2E"
         scene.gmi_author = "GakumasMI"
         scene.gmi_neutral_material = False
-        scene.gmi_outline_width_mode = "DISABLE_ALL"
         scene.gmi_vertex_color_mode = "CONSTANT_BLACK"
         scene.gmi_base_color_file = str(base)
         scene.gmi_packed_mask_file = str(packed)
@@ -193,7 +192,6 @@ with tempfile.TemporaryDirectory(prefix="gmi-blender-e2e-") as tmp:
                   or obj.data.color_attributes.new(name="COLOR", type="FLOAT_COLOR", domain="POINT"))
         marks = [(index / 255.0, 0.125, 0.0588, 1.0) for index in range(len(obj.data.vertices))]
         colour.data.foreach_set("color", [channel for mark in marks for channel in mark])
-        scene.gmi_outline_width_mode = "KEEP"
         scene.gmi_vertex_color_mode = "SOURCE"
         assert bpy.ops.gmi.export_bundle_source() == {"FINISHED"}
         exported = json.loads(
@@ -208,7 +206,6 @@ with tempfile.TemporaryDirectory(prefix="gmi-blender-e2e-") as tmp:
         except RuntimeError:
             result = {"CANCELLED"}
         assert result == {"CANCELLED"}, "SOURCE 模式缺逐顶点 COLOR 必须拦下，不能静默换描边色"
-        scene.gmi_outline_width_mode = "DISABLE_ALL"
         scene.gmi_vertex_color_mode = "CONSTANT_BLACK"
 
         # 一键打包成功后，游戏要读取的 mod.json 必须和成品 bundle 并排，

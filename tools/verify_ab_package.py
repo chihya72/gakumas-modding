@@ -224,7 +224,7 @@ def _check_helper_rig(report, geo: dict, sidecar: dict, is_body: bool):
                 "；肩/肘/腕在扭转时会剪切",
                 "源模型自带捩骨（MMD 腕捩/手捩、原神 UpperArmTwist）的话，"
                 "确认骨名映射把它们落到 *_Roll_H 而不是折叠进 LeftArm；"
-                "源模型没有捩骨时，在 Blender 里补骨并用插件的「从相邻骨劈权重」处理；"
+                "源模型没有捩骨时，在 Blender 里给相应的矫正骨手动分配权重；"
                 "不要用离线脚本直接重写整包权重")
     elif share < HELPER_FLOOR:
         _record(report, "warnings",
@@ -312,6 +312,9 @@ def _check_ownership(report, sidecar: dict):
     # *_S, Spine2) is legal.  Leakage means a source name survived into that array
     # without being mapped to a target or declared as a runtime-created new bone.
     source_leaks = sorted((bone_names & source_names) - mapped_targets - declared)
+    collisions = set(source_report.get("targetNameCollisions") or [])
+    source_leaks = [name for name in source_leaks if not (
+        name in collisions and mapped.get(name) in declared and mapped[name] in bone_names)]
     bad_parents = []
     known = bone_names | declared | mapped_targets | set(CRITICAL_BONES) | {"Hips"}
     for item in declared_records:
@@ -554,26 +557,103 @@ def _check_swing_chains(report, sidecar: dict, bones, created):
         _record(report, "errors", "swingChains 契约不符: " + "; ".join(problems))
 
 
-def verify_package(root, log_paths=(), hash_paths=()):
-    bundle_src = _bundle_src(Path(root))
-    manifest_path = bundle_src / "mod.json"
-    manifest = _read_json(manifest_path)
-    report = {
-        "ok": False,
-        "bundleSource": str(bundle_src),
-        "errors": [],
-        "warnings": [],
-        "findings": [],
-        "files": {},
-    }
-    for path in sorted(bundle_src.iterdir()):
-        if path.is_file():
-            report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": _sha256(path)}
+def _rules(manifest):
+    for rep in manifest.get("replacements") or [{}]:
+        for rule in rep.get("renderers") or [{}]:
+            yield rep,rule,rule.get("source") or rep.get("source",""),rule.get("skeleton") or rep.get("skeleton","")
 
-    replacements = manifest.get("replacements") or []
-    replacement = replacements[0] if replacements else {}
+
+def _check_native_base(path, manifest, sidecar):
+    import UnityPy
+    companion = Path(str(path) + ".native.bundle")
+    if not companion.is_file() or not companion.stat().st_size:
+        raise ValueError(f"缺少组合底模或文件为空，请同时复制 {companion.name}")
+    previous = UnityPy.config.FALLBACK_UNITY_VERSION
+    try:
+        UnityPy.config.FALLBACK_UNITY_VERSION = "2022.3.57f1"
+        env = UnityPy.load(str(companion))
+        if "assets/gmi/native/base.prefab" not in env.container:
+            raise ValueError("组合底模缺少 base.prefab")
+        objects = {o.path_id:o for o in env.objects}
+        ab, = [o.read_typetree() for o in objects.values() if o.type.name=="AssetBundle"]
+        if ab["m_Name"] != manifest["id"] + ".native":
+            raise ValueError("组合底模来自其他 MOD")
+        smr, = [o.read_typetree() for o in objects.values() if o.type.name=="SkinnedMeshRenderer"]
+        def name(ref):
+            tr = objects[ref["m_PathID"]].read_typetree()
+            return objects[tr["m_GameObject"]["m_PathID"]].read_typetree()["m_Name"]
+        missing = {name(p) for p in smr["m_Bones"]} - {b["name"] for b in sidecar["bones"]}
+        if missing:
+            raise ValueError("组合底模与骨表不匹配 " + ", ".join(sorted(missing)[:4]))
+    finally:
+        UnityPy.config.FALLBACK_UNITY_VERSION = previous
+
+
+def verify_bundle(path, expected=None):
+    """Re-open the finished file. Match the SMR via GameObject and actual mesh reference."""
+    import UnityPy
+    env=UnityPy.load(str(path))
+    objects={o.path_id:o for o in env.objects}
+    tree=next(o for o in env.objects if o.type.name=="AssetBundle").read_typetree()
+    files={k.lower():objects[v["asset"]["m_PathID"]] for k,v in tree["m_Container"]}
+    def read(key):
+        obj=files.get(key.lower())
+        if not obj or obj.type.name!="TextAsset":
+            raise ValueError(f"缺少内嵌数据 {key}")
+        return json.loads(obj.read().text)
+    key=next(k for k in files if k.endswith("/mod.json"))
+    manifest=read(key)
+    errors=[]
+    if expected and manifest!=expected:
+        errors.append("成品清单与本次导出不一致")
+    smrs={}
+    for obj in objects.values():
+        if obj.type.name!="SkinnedMeshRenderer":
+            continue
+        tr=obj.read_typetree()
+        go=objects[tr["m_GameObject"]["m_PathID"]].read_typetree()
+        smrs.setdefault(go["m_Name"],[]).append(tr)
+    reports=[]
+    for rep,rule,source,skeleton in _rules(manifest):
+        name=rule.get("modRenderer") or rule.get("targetRenderer") or source
+        try:
+            if len(smrs.get(name,[]))!=1:
+                raise ValueError("找不到唯一蒙皮渲染器")
+            renderer=smrs[name][0]
+            mesh=objects[renderer["m_Mesh"]["m_PathID"]].read_typetree()
+            sidecar=read(skeleton)
+            if rep.get("nativeBase"):
+                try:
+                    _check_native_base(path,manifest,sidecar)
+                except Exception as exc:
+                    errors.append(f"{name} 组合底模检查失败 {exc}")
+            geo=read(key.rsplit("/",1)[0]+"/"+source+".geojson.txt")
+            n=mesh["m_VertexData"]["m_VertexCount"]
+            count=len(sidecar["bones"])
+            slots=len(renderer["m_Materials"])
+            if sidecar.get("buildId")!=manifest.get("buildId") or sidecar.get("runtimeProtocol")!=1:
+                errors.append(f"{name} 清单与骨表版本不一致")
+            if not (n==geo["m_VertexCount"]==len(geo["m_Skin"])):
+                errors.append(f"{name} 顶点和蒙皮数量不一致")
+            if not (count==len(mesh["m_BindPose"])==len(renderer["m_Bones"])==len(geo["m_BindPose"])):
+                errors.append(f"{name} 网格绑定姿势、骨表或渲染器骨数不一致")
+            if len(mesh["m_SubMeshes"])!=len(geo["m_SubMeshes"]):
+                errors.append(f"{name} 子网格数量不一致")
+            for item in rep.get("textures",[]):
+                if item.get("rendererName") not in (None,"",name,rule.get("targetRenderer")):
+                    continue
+                tex=files.get(item["asset"].lower())
+                if not tex or tex.type.name!="Texture2D" or not 0<=int(item.get("materialSlot",0))<slots:
+                    errors.append(f"{name} 贴图或材质槽缺失 {item['asset']}")
+            reports.append(dict(name=name,vertices=n,bones=count,slots=slots))
+        except (KeyError,ValueError,TypeError,IndexError) as e:
+            errors.append(f"{name} 成品检查失败 {e}")
+    return {"ok":not errors,"errors":errors,"renderers":reports}
+
+
+def _verify_renderer(report,bundle_src,manifest,replacement,rule,geo_paths):
     sidecar_path = _asset_path(bundle_src, replacement.get("skeleton", ""))
-    geo_paths = sorted(bundle_src.glob("*.geojson.txt"))
+
     if not sidecar_path.is_file():
         _record(report, "errors", f"找不到骨骼 sidecar: {sidecar_path.name}")
         sidecar = {}
@@ -616,6 +696,10 @@ def verify_package(root, log_paths=(), hash_paths=()):
     )
     t4_files = []
     for item in replacement.get("textures", []) or []:
+        if item.get("rendererName") and rule and item["rendererName"] not in (rule.get("targetRenderer"),rule.get("modRenderer")):
+            continue
+        if not _asset_path(bundle_src,item.get("asset","")).is_file():
+            _record(report,"errors",f"材质槽 {item.get('materialSlot',0)} 缺图 {item.get('asset','')}","重新指定该材质贴图")
         prop = str(item.get("property", "")).lower()
         if "t4" in prop or "shade" in prop or "sdw" in prop:
             path = _asset_path(bundle_src, item.get("asset", ""))
@@ -659,6 +743,94 @@ def verify_package(root, log_paths=(), hash_paths=()):
         report["colors"] = geometry_reports[0]["colors"]
         if geometry_reports[0]["weights"] is not None:
             report["weights"] = geometry_reports[0]["weights"]
+
+
+def transparent_routes(manifest, report):
+    """Candidate paths for Gmi/Transparent, not a claim that a camera drew them."""
+    routes=[]
+    for rep in manifest.get("replacements",[]):
+        if not isinstance(rep,dict):
+            continue
+        for item in rep.get("transparentMaterials") or ():
+            if not isinstance(item,dict):
+                continue
+            props=item.get("props")
+            props=props if isinstance(props,dict) else {}
+            slot=item.get("materialSlot",-1)
+            renderer=item.get("rendererName") or rep.get("rendererName","")
+            label=f"{renderer} 槽 {slot}"
+            def enabled(key,default=0):
+                v=props.get(key,default)
+                return (v if type(v) in (int,float) else default)>.5
+            q=item.get("renderQueue",-1)
+            q=q if type(q) is int and q>=0 else 2400
+            passes=[]
+            if enabled("_GmiBakedAfterDof"):
+                # ModRuntime forces 3000 and disables both native and forward paths.
+                q=3000
+                passes.append("GmiBakedAfterDof")
+            elif q<=2500:
+                if enabled("_ZPrePassEnable",1):
+                    passes.append("VLActorTransparentZPrePass")
+                if enabled("_ActorTransparentEnable",1):
+                    passes.append("VLActorTransparent")
+                if enabled("_DepthClaimEnable"):
+                    passes.append("UniversalGBufferActor")
+            elif enabled("_ForwardEnable"):
+                passes.append("UniversalForwardOnly")
+            if "UniversalGBufferActor" in passes:
+                _record(report,"warnings",label+" 透明深度代理可能阻止背景颜色回填，产生白块",
+                        "连续半透明请移除重复代理网格，按各自图集启用 _GmiBakedAfterDof。")
+            if enabled("_ProxyEnable"):
+                _record(report,"warnings",label+" 使用旧 _ProxyEnable，当前 Gmi/Transparent 无此属性",
+                        "移除旧代理，连续半透明段应使用 _GmiBakedAfterDof。")
+            elif passes and all(tag.startswith("VLActorTransparent") for tag in passes):
+                _record(report,"warnings",label+" 仅声明了角色透明实验通道",
+                        "核对日志是否记录 VLActorTransparentPass.Execute FIRED，安装探针不能证明执行。")
+            if not passes:
+                _record(report,"warnings",label+f" 在队列 {q} 没有匹配的常规透明通道",
+                        "核对材质开关与队列。原生角色透明使用不透明队列，后景深需显式启用。")
+            routes.append(dict(renderer=renderer,slot=slot,queue=q,candidates=passes,
+                               requiresActorPass=bool(passes) and all(
+                                   tag.startswith("VLActorTransparent") for tag in passes)))
+    return routes
+
+
+def verify_package(root, log_paths=(), hash_paths=()):
+    bundle_src = _bundle_src(Path(root))
+    manifest_path = bundle_src / "mod.json"
+    manifest = _read_json(manifest_path)
+    report = {
+        "ok": False,
+        "bundleSource": str(bundle_src),
+        "errors": [],
+        "warnings": [],
+        "findings": [],
+        "files": {},
+    }
+    for path in sorted(bundle_src.iterdir()):
+        if path.is_file():
+            report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": _sha256(path)}
+
+    report["renderers"]=[]
+    report["geometries"]=[]
+    for rep,rule,source,skeleton in _rules(manifest):
+        paths=[bundle_src / (source+".geojson.txt")] if source else sorted(bundle_src.glob("*.geojson.txt"))
+        label=rule.get("modRenderer") or rule.get("targetRenderer") or source or "default"
+        current={"name":label,"source":source,"errors":[],"warnings":[],"findings":[]}
+        try:
+            _verify_renderer(current,bundle_src,manifest,dict(rep,skeleton=skeleton,renderers=[rule]),rule,
+                             [p for p in paths if p.is_file()])
+        except (OSError,ValueError,KeyError,IndexError,TypeError,AttributeError) as e:
+            _record(current,"errors",f"无法解析 {e}")
+        for f in current["findings"]:
+            _record(report,f["level"],label+": "+f["message"],f["action"])
+        report["geometries"].extend(current.get("geometries",[]))
+        if not report["renderers"]:
+            report.update({k:v for k,v in current.items() if k not in report})
+        report["renderers"].append(current)
+    report["transparentRoutes"]=transparent_routes(manifest,report)
+    sidecar_build=manifest.get("buildId")
 
     for path in log_paths:
         path = Path(path)

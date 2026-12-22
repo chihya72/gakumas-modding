@@ -11,7 +11,7 @@
 - 映射作者模型与游戏骨骼
 - 准备贴图、材质和描边数据
 - 检查模型并导出完整 Mod 目录
-- 提供用于识别目标资源的 3DMigoto 抓帧环境
+- 从 libraries 按角色或名称直接导入参考模型和骨架
 
 ## 下载与安装
 
@@ -21,13 +21,12 @@
 gakumas-mod-toolkit-<版本>.zip
 ```
 
-发布包包含 Blender 插件、3DMigoto 抓帧环境和安装说明：
+制作工具包含 Blender 插件和安装说明。
 
 ```text
 blender-addon\
   gakumas_mi-<版本>.zip
 
-3dmigoto_gkms\
 安装说明.txt
 ```
 
@@ -43,7 +42,9 @@ blender-addon\
 3D 视图 → 右侧边栏（N）→ GakumasMI
 ```
 
-支持 Blender 4.2 LTS 和 4.5 LTS。完整的资源库、Python 依赖、抓帧环境和 Runtime 安装方法见 [安装与资源](docs/wiki/1-安装与资源.md)。
+支持 Blender 4.2 LTS 和 4.5 LTS。Windows x64 完整插件内置打包器。RC4 本地测试包另外包含 Runtime，资源库另备。参见 [安装](docs/wiki/1-安装与资源.md)、[资源库](docs/wiki/2-插件负责什么.md) 和 [按名称查找模型](docs/wiki/14-抓帧与模型查找.md)。
+
+身体、[发型与发饰](docs/wiki/9-发型与发饰.md) 在导出时自动处理描边。使用[实验性物理融合](docs/wiki/13-原生物理底模.md)时还需安装同次导出的 `<mod-id>.bundle.native.bundle`。
 
 ## 制作流程
 
@@ -83,7 +84,7 @@ blender-addon\
 
 作者模型需要具备可用的骨架和权重。插件不会自动完成建模对齐、删头、UV 整理或坏权重修复。
 
-3DMigoto 在本项目中只用于抓帧，不负责加载成品 Mod。
+开发者可在仓库单独使用 `tools/frame_analysis.py` 分析 GPU 数据。
 
 ## 文档
 

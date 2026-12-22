@@ -1,4 +1,5 @@
 import json
+import re
 import traceback
 import shutil
 import subprocess
@@ -30,7 +31,9 @@ def _resolve_patch_script():
 NON_BONE_GROUPS = frozenset({"mmd_edge_scale", "mmd_vertex_order"})
 
 def _is_bone_group(name):
-    return bool(name) and not name.startswith("GMI_") and name not in NON_BONE_GROUPS
+    # Native donor bones get a costume prefix when the target already has the name.
+    return bool(name) and name not in NON_BONE_GROUPS and (
+        not name.startswith("GMI_") or bool(re.fullmatch(r"GMI_(?:[a-z]+-)?[0-9]{4}_.+", name)))
 
 
 def _dominant_group_tip_offsets(obj):
@@ -136,8 +139,13 @@ def _bind_sanity_report(obj, remap):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     try:
-        _mod, reference, game = module.find_objects()
-    except SystemExit:
+        reference=_profile_weight_reference(bpy.context,"body")
+        if reference.get("gmi_coordinate_convention",1)!=core.COORDINATE_CONVENTION:
+            return None
+        game=_armature_of(reference)
+        if not game:
+            return None
+    except (ValueError,SystemExit):
         return None  # 场景里没有参考体，作者没走带权重参考流程，不拦
     report = module.measure(obj, reference, game, remap)
     failed, unmeasured = [], []
@@ -188,14 +196,18 @@ def _resolve_bundle_template(scene, asset_id):
 
     模板文件名是**算出来的**不是猜的：`build_phase3_templates.py` 固定按
     `template_<目标资源名>.bundle` 命名，而目标资源名（`mdl_chr_ttmr-cstm-0111_body`）
-    已经在配置档里。以前让作者自己从 908 个文件里挑一个 —— 他多半不知道抓帧抓到的
-    那套衣服叫什么编号，挑错了导出照样跑，出来的是坏包。
+    可由当前选择的目标确定。
 
     仍然接受直接填文件：老 .blend 里存的是文件路径，别人单发一个模板给你也是这种情况。
     """
     raw = bpy.path.abspath(str(scene.gmi_bundle_template or "").strip())
+    if not raw and asset_id:
+        from .studio import discover
+        _, paths = discover(scene, asset=asset_id)
+        if paths.get("template"):
+            return str(paths["template"])
     if not raw:
-        raise ValueError("请先选择模板 bundle 所在目录（网盘素材包里的 templates）")
+        raise ValueError(f"请选择包含 template_{asset_id}.bundle 的模板目录")
     path = Path(raw)
     if path.is_file():
         return str(path)
@@ -203,7 +215,7 @@ def _resolve_bundle_template(scene, asset_id):
         raise ValueError(f"模板路径不存在：{path}")
     if not asset_id:
         raise ValueError(
-            "配置档里没有目标资源名，无法自动找模板。请回阶段 1 重新生成配置档，"
+            "没有目标资源名，无法自动找模板。请回阶段 1 选择模型，"
             "或直接把模板 .bundle 文件填到这里")
     wanted = path / f"template_{asset_id}.bundle"
     if not wanted.is_file():
@@ -211,6 +223,35 @@ def _resolve_bundle_template(scene, asset_id):
             f"这个目录里没有 {wanted.name}：目标资源是 {asset_id}，模板必须是同名的那一个。"
             "确认选的是网盘素材包的 templates 目录；只下载了部分模板时，按这个文件名去补")
     return str(wanted)
+
+
+def _report_package(operator,scene,folder,bundle=None):
+    """Author feedback only. Keep all findings, including secondary renderers."""
+    import importlib.util
+    try:
+        script=_resolve_patch_script().with_name("verify_ab_package.py")
+        spec=importlib.util.spec_from_file_location("gmi_package_check",script)
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        result=module.verify_package(folder)
+        if bundle and vendored_unitypy():
+            packed=module.verify_bundle(bundle,core.load_json(folder/"mod.json"))
+            result["packed"]=packed
+            result["errors"].extend(packed["errors"])
+            result["ok"]=not result["errors"]
+        elif bundle:
+            result["warnings"].append("当前 Blender 缺 UnityPy，只检查了导出源")
+        detail=bpy.data.texts.get("GMI · 成品检查") or bpy.data.texts.new("GMI · 成品检查")
+        detail.clear()
+        detail.write(json.dumps(result,ensure_ascii=False,indent=2))
+        scene.gmi_studio_result=(f"{len(result['renderers'])} 个渲染器，{len(result['errors'])} 错误，"
+            f"{len(result['warnings'])} 提醒 · 见文本 GMI · 成品检查。换骨 / 物理后重进场景")
+        issues=result["errors"] or result["warnings"]
+        if issues:
+            operator.report({"WARNING"},scene.gmi_studio_result+"。"+issues[0])
+    except Exception as e:
+        scene.gmi_studio_result=f"成品未完成检查 {e}"
+        operator.report({"WARNING"},scene.gmi_studio_result)
 
 
 def _run_bundle_patch(scene, mod_root, output_bundle, asset_id=""):
@@ -339,7 +380,6 @@ def _neutral_material_dds(semantic, component_id="body"):
     return str(output)
 from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
-from mathutils.kdtree import KDTree
 
 from . import core, topology_map
 
@@ -383,29 +423,24 @@ def _rgba8_to_mask_channel(rgba8):
     return np.clip(channel + 0.5, 0, 255).astype(np.uint8)
 
 
-def _scene_paths(scene):
-    profile_dir = bpy.path.abspath(scene.gmi_profile_dir)
-    capture_dir = bpy.path.abspath(scene.gmi_capture_dir) if scene.gmi_capture_dir else None
-    output_dir = bpy.path.abspath(scene.gmi_output_dir)
-    return profile_dir, capture_dir, output_dir
-
-
 def _resolve_body_json_library(scene, component_id=None):
+    from . import library
     component_id = component_id or _scene_component_id(scene)
-    profile_dir = bpy.path.abspath(scene.gmi_profile_dir)
-    # 已补全的配置档自带 Reference（真实或合成骨架），优先用它，与资源库解耦。
-    if profile_dir:
-        ref = core.resolve_profile_reference(profile_dir, component_id)
-        if ref:
-            scene.gmi_source_mesh_json = ref["meshJson"]
-            scene.gmi_skeleton_json = ref["skeletonJson"]
-            return ref
-    library_dir = bpy.path.abspath(scene.gmi_body_json_library_dir)
-    if not library_dir:
-        raise ValueError("请先选择网格 JSON 资源库目录")
-    result = core.resolve_body_json_resource(profile_dir, library_dir, component_id)
+    asset = library.profile_asset(scene)
+    raw = scene.gmi_body_json_library_dir.strip()
+    result = None
+    if scene.gmi_profile_dir.strip() and not scene.gmi_body_resource.strip():
+        result = core.resolve_profile_reference(bpy.path.abspath(scene.gmi_profile_dir), component_id)
+        if result and result["body"] != asset:
+            raise ValueError("旧工程的目标不匹配，请重新选择资源库模型")
+    if not result:
+        if not asset:
+            raise ValueError("请按角色、名称或编号选择目标模型")
+        if not raw:
+            raise ValueError("请指定 libraries 根目录")
+        result = core.library_reference(library.path(raw), asset, component_id)
     scene.gmi_source_mesh_json = result["meshJson"]
-    scene.gmi_skeleton_json = result.get("skeletonJson") or ""
+    scene.gmi_skeleton_json = result["skeletonJson"]
     return result
 
 
@@ -649,11 +684,17 @@ def _vertex_colors(mesh):
 def _profile_weight_reference(context, component_id=None):
     if component_id is None:
         component_id = _object_component_id(_author_mesh(context), context.scene)
+    from . import library
+    asset = library.profile_asset(context.scene)
     references = [
         obj for obj in context.scene.objects
         if obj.type == "MESH" and obj.get("gmi_weighted_reference")
         and (component_id is None or obj.get("gmi_component_id") == component_id)
+        and (not obj.get("gmi_reference_asset") or obj.get("gmi_reference_asset") == asset)
     ]
+    current=[ref for ref in references if ref.get("gmi_coordinate_convention",1)==core.COORDINATE_CONVENTION]
+    if current:
+        references=current
     if not references:
         raise ValueError("场景里没有带权重参考模型；请先在步骤①点「导入参考模型与骨架」")
     if len(references) > 1:
@@ -903,6 +944,7 @@ def _override_active(data):
     return bool(
         str(data.get("target") or "").strip()
         or str(data.get("strategy") or "auto") != "auto"
+        or data.get("explicit",False)
     )
 
 
@@ -950,6 +992,8 @@ def _row_state(item):
     targets = []
     for decision in decisions.values():
         target = decision["target"] or decision["auto_target"]
+        if decision["strategy"]=="follow_named":
+            target=decision["target"]
         targets.append(target)
         states.append(core.row_state(target, decision["strategy"]))
     if "reject" in states:
@@ -979,7 +1023,7 @@ def _form_bone_map(scene):
     return {name: decision["target"]
             for item in _mapping_rows(scene)
             for name, decision in _row_member_decisions(item).items()
-            if decision["target"]}
+            if decision["target"] and decision["strategy"] != "follow_named"}
 
 
 def _form_physics_overrides(scene):
@@ -989,10 +1033,12 @@ def _form_physics_overrides(scene):
     不翻译的话它们会掉进"按位置蹭最近摇物骨"那条兜底路径，静态装饰骨反而被绑上物理。
     """
     physical = {"bake": "rigid", "reject": "rigid"}
-    return {name: physical.get(decision["strategy"], decision["strategy"])
+    return {name: ("follow:"+decision["target"] if decision["strategy"]=="follow_named"
+                   else physical.get(decision["strategy"], decision["strategy"]))
             for item in _mapping_rows(scene)
             for name, decision in _row_member_decisions(item).items()
-            if decision["strategy"] != "auto" and not decision["target"]}
+            if (decision["strategy"]=="follow_named" and decision["target"])
+            or (decision["strategy"] not in ("auto","follow_named") and not decision["target"])}
 
 
 def _form_swing_categories(scene):
@@ -1095,7 +1141,7 @@ def _resolve_source_bone_remap(obj, bone_map, scene, skeleton=None):
     explicit = {}
     if scene.gmi_bone_remap_file:
         remap_data = core.load_json(Path(bpy.path.abspath(scene.gmi_bone_remap_file)))
-        explicit = dict(remap_data.get("bones", remap_data))
+        explicit = dict(remap_data.get("bones", {} if {"physics","swingCategories","swingAnchors"} & remap_data.keys() else remap_data))
     # 面板表单比外部 JSON 更"手边",冲突时以表单为准
     explicit.update(_form_bone_map(scene))
     report = _preset_bone_remap(obj, bone_map, scene)
@@ -1114,16 +1160,32 @@ def _resolve_source_bone_remap(obj, bone_map, scene, skeleton=None):
         if getattr(scene, "gmi_physics_override_file", ""):
             override_data = core.load_json(
                 Path(bpy.path.abspath(scene.gmi_physics_override_file)))
-            physics_overrides = dict(override_data.get("physics", override_data))
+            physics_overrides = dict(override_data.get("physics", {} if {"bones","swingCategories","swingAnchors"} & override_data.keys() else override_data))
         # 同上:面板表单比外部 JSON 更"手边",冲突时以表单为准
         physics_overrides.update(_form_physics_overrides(scene))
+        for name,strategy in list(physics_overrides.items()):
+            if strategy=="reject":
+                raise ValueError(f"{name} 在外部配置中已拒绝导出")
+            if strategy=="bake":
+                if not obj.get("gmi_baked_rest_offset"):
+                    raise ValueError(f"{name} 在外部配置中要求先烘焙形变")
+                physics_overrides[name]="rigid"
+        from . import studio
+        kept = studio.source_members(obj)
+        if kept:
+            for name in kept:
+                if name in explicit or physics_overrides.get(name,"integrate")!="integrate":
+                    raise ValueError(f"源链 {name} 已有手动策略，请清除覆盖或返回原件")
+            report["accessoryBones"]=[k for k in report["accessoryBones"] if k not in kept]
+        for name in studio.native_names(obj)-set(kept.values()):
+            physics_overrides.setdefault(name, "integrate")
         # 作者给了物理策略、又没填目标骨 = 他明确说这根骨不走目标骨。以前这种骨如果**名字**
         # 恰好也在目标骨架里（`build_bone_remap` 的 direct 命中），名字仍然赢，作者的
         # 「自建摇物链」被静默吞掉 —— 违反「作者覆盖 > 内置规则」。实测代价：IP 源的
         # `*Skirt*_S` 与目标服装同名但位置差 221mm，包臀裙会被拉成目标那条裙子的形状。
         # 只认全名（前缀匹配留给 build_accessory_physics_remap 的策略解析，不用来解绑映射）。
         forced_helpers = [name for name, strategy in physics_overrides.items()
-                          if name in remap and name not in explicit and strategy != "rigid"]
+                          if name in remap and name not in kept and name not in explicit and strategy != "rigid"]
         for name in forced_helpers:
             remap.pop(name, None)
             report["bones"].pop(name, None)
@@ -1171,12 +1233,16 @@ def _resolve_source_bone_remap(obj, bone_map, scene, skeleton=None):
             driver_bones=_form_driver_bones(scene),
             weight_by_name=dict(_weighted_group_mass(obj)),
             dominant_by_name=_dominant_group_counts(obj),
-            swing_anchor_bones=_form_swing_anchor_bones(scene),
+            swing_anchor_bones=_form_swing_anchor_bones(scene) | {
+                n for n,v in override_data.get("swingAnchors",{}).items() if v},
             tip_offset_by_name=_dominant_group_tip_offsets(obj),
             driver_reference_links=_driver_reference_links(skeleton),
         )
         # 新骨链的根挂在游戏骨下，local 必须按游戏骨架的静止姿势重算
         _retarget_new_bone_roots(report["newBones"]["newBones"], records, skeleton)
+        studio.apply_profiles(obj, report["newBones"], skeleton,
+                              getattr(scene,"gmi_measure_motion",False), scene=scene)
+        remap.update(kept)
         # 闸门：点名走原版布料驱动器、却一根都没真的挂上 = 静默退回摇物。build_driver_block
         # 判不出左右或表里没这型驱动器时返回 None，此前只是无声地留着 swing —— 作者选了
         # 驱动器、拿到摇物、日志全绿。实测 192 根 MMD 裙骨一根都没挂上就是这么过去的。
@@ -1196,36 +1262,6 @@ def _resolve_source_bone_remap(obj, bone_map, scene, skeleton=None):
         group.name for group in obj.vertex_groups
         if _is_bone_group(group.name) and group.name not in remap]
     return remap, report
-
-
-def _semantic_bone_names(group_names):
-    tokens = ("HandThumb", "HandIndex", "HandMiddle", "HandRing", "HandPinky")
-    return {name for name in group_names if any(token in name for token in tokens)} | {
-        name for name in group_names if name == "Neck"
-    }
-
-
-def _normalize_profile_weights(obj, maximum=4):
-    """Limit to the strongest Profile influences and normalize without context operators."""
-    groups = {group.index: group for group in obj.vertex_groups}
-    truncated_total = 0.0
-    zero_vertices = []
-    for vertex in obj.data.vertices:
-        weighted = sorted(
-            ((item.group, float(item.weight)) for item in vertex.groups if item.weight > 0.0),
-            key=lambda item: item[1], reverse=True,
-        )
-        if not weighted:
-            zero_vertices.append(vertex.index)
-            continue
-        kept = weighted[:maximum]
-        truncated_total += sum(weight for _, weight in weighted[maximum:])
-        total = sum(weight for _, weight in kept)
-        for group_index, _ in weighted:
-            groups[group_index].remove([vertex.index])
-        for group_index, weight in kept:
-            groups[group_index].add([vertex.index], weight / total, "REPLACE")
-    return zero_vertices, truncated_total
 
 
 def _vertex_group_indices(obj, name):
@@ -1303,342 +1339,27 @@ def _material_slot_alpha_modes(obj):
     return result
 
 
-def _load_rgba_sampler(image_path):
-    if not image_path:
-        return None
-    path = bpy.path.abspath(image_path)
-    if not path:
-        return None
-    import numpy as np
-
-    image = bpy.data.images.load(path, check_existing=False)
-    try:
-        width, height = int(image.size[0]), int(image.size[1])
-        if width <= 0 or height <= 0:
-            return None
-        buffer = np.empty(width * height * 4, dtype=np.float32)
-        image.pixels.foreach_get(buffer)
-        buffer = np.nan_to_num(buffer, nan=0.0, posinf=1.0, neginf=0.0)
-        # Blender exposes image pixels bottom-to-top; DDS/PIL and GPU UV sampling
-        # for the frame dumps are top-to-bottom. Flip here so the native COLOR
-        # synthesis sees the same top-to-bottom texel order as DDS/PIL and the GPU frame dump.
-        pixels = np.clip(
-            buffer.reshape(height, width, 4)[::-1] * 255.0 + 0.5, 0, 255
-        ).astype(np.uint8)
-    finally:
-        bpy.data.images.remove(image)
-
-    def sample(uv):
-        u = core._safe_float(uv[0], 0.0) % 1.0
-        v = core._safe_float(uv[1], 0.0) % 1.0
-        x = min(width - 1, max(0, int(u * width)))
-        y = min(height - 1, max(0, int((1.0 - v) * height)))
-        r, g, b, a = pixels[y, x]
-        return int(r), int(g), int(b), int(a)
-
-    return sample
 
 
-def _color_feature(uv, rgba):
-    r, g, b, _ = rgba or (128, 128, 128, 255)
-    luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
-    return (core._safe_float(uv[0], 0.0) * 2.0, core._safe_float(uv[1], 0.0) * 2.0, luma)
-
-
-def _object_vertex_arrays(obj):
-    import numpy as np
-
-    world = obj.matrix_world
-    normal_matrix = world.to_3x3().inverted().transposed()
-    positions, normals = [], []
-    for vertex in obj.data.vertices:
-        position = world @ vertex.co
-        normal = (normal_matrix @ vertex.normal).normalized()
-        positions.append((float(position.x), float(position.y), float(position.z)))
-        normals.append((float(normal.x), float(normal.y), float(normal.z)))
-    return np.asarray(positions, dtype=np.float32), np.asarray(normals, dtype=np.float32)
-
-
-def _mesh_triangles(mesh):
-    faces = []
-    for poly in mesh.polygons:
-        vertices = list(poly.vertices)
-        if len(vertices) == 3:
-            faces.append(vertices)
-        elif len(vertices) > 3:
-            for index in range(1, len(vertices) - 1):
-                faces.append([vertices[0], vertices[index], vertices[index + 1]])
-    return faces
-
-
-def _source_weight_matrix(reference):
-    import numpy as np
-
-    groups = list(reference.vertex_groups)
-    slots = {group.index: index for index, group in enumerate(groups)}
-    weights = np.zeros((len(reference.data.vertices), len(groups)), dtype=np.float64)
-    for vertex in reference.data.vertices:
-        for item in vertex.groups:
-            slot = slots.get(item.group)
-            if slot is not None and item.weight > 0.0:
-                weights[vertex.index, slot] = float(item.weight)
-    return groups, weights
-
-
-def _write_weight_matrix(target, groups, weights, threshold=1e-8):
-    for group in groups:
-        target.vertex_groups.new(name=group.name)
-    target_groups = list(target.vertex_groups)
-    for vertex_index, row in enumerate(weights):
-        for group_index, value in enumerate(row):
-            if value > threshold:
-                target_groups[group_index].add([vertex_index], float(value), "REPLACE")
-
-
-def _normalize_numpy_vectors(values):
-    import numpy as np
-
-    length = np.linalg.norm(values, axis=1, keepdims=True)
-    return values / np.maximum(length, 1e-8)
-
-
-def _sample_vertex_rgb(sampler, uvs):
-    import numpy as np
-
-    if not sampler:
-        return np.full((len(uvs), 3), 0.5, dtype=np.float32)
-    colors = []
-    for uv in uvs:
-        r, g, b, _ = sampler(uv)
-        colors.append((r / 255.0, g / 255.0, b / 255.0))
-    return np.asarray(colors, dtype=np.float32)
-
-
-def _synthesize_export_native_colors(profile_dir, component_id, data, target_base_color_file, color_per_slot=None):
-    import numpy as np
-
-    texture_notes = []
-    try:
-        tgt_sampler = _load_rgba_sampler(target_base_color_file)
-    except Exception as exc:
-        tgt_sampler = None
-        texture_notes.append(f"target baseColor unavailable: {exc}")
-    tgt_uv = np.nan_to_num(np.asarray(data["uv0"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    tgt_rgb = _sample_vertex_rgb(tgt_sampler, tgt_uv)
-
-    # 复刻原版描边色:逐顶点把【该点基础色】编码进 COLOR 的 nibble。
-    # 实测原版编码系数(saki body draw227, o1=(R高,R低,G高)/15 与基础色相关 0.94/0.77/0.24):
-    #   R高4位 ≈ 4.08×baseR, R低4位 ≈ 1.03×baseG, G高4位 ≈ 0.63×baseB
-    # 描边 VS 解出 o1≈基础色,×全局常量 → 衣服自身颜色的暗化描边(贴合衣服、不死黑)。
-    # ramp行(g低4位)/宽度(b)/光照(a) 仍按材质预设(防色块、对称)。
-    # 曲线与暗部塌绿的处理都在 core.outline_nibbles_from_base。
-    OUTLINE_GAIN = 1.0   # 整体微调:实机整体偏弱调>1,偏强调<1
-    colors = []
-    for index in range(len(tgt_uv)):
-        r_high, r_low, g_high = core.outline_nibbles_from_base(
-            tgt_rgb[index][0], tgt_rgb[index][1], tgt_rgb[index][2], OUTLINE_GAIN
-        )
-        # 保留 gather 已写好的 ramp行(g低)/宽度(b,已按「描边宽度」处理)/光照(a);只改描边色 R/G高位
-        existing = data["colors"][index] if index < len(data["colors"]) else (0.0, 0.0, 1.0, 0.0)
-        g8 = core._safe_unorm8(existing[1])
-        r_byte = r_high * 16 + r_low
-        g_byte = g_high * 16 + (g8 & 0x0F)
-        colors.append((r_byte / 255.0, g_byte / 255.0, existing[2], existing[3]))
-
-    return colors, {
-        "method": "export_outline_color_from_basecolor",
-        "encodeFactors": {"rHigh": 4.08, "rLow": 1.03, "gHigh": 0.63},
-        "encodedVertices": len(colors),
-        "totalVertices": len(colors),
-        "textureNotes": texture_notes,
-    }
-
-
-# 原版 hair 可按顶点/发片改变描边色；任意新拓扑无法可靠复刻区域映射，故安全作者模式使用
-# 全网格常量档。描边色 nibble=(R高,R低,G高)/15，宁小勿大，避免暗部量化塌绿。
-HAIR_OUTLINE_TIERS = {
-    "DARK": (0, 0, 1),
-    "PINK": (1, 0, 0),
-    "BLONDE": (4, 2, 1),
-    "BLACK": (0, 0, 0),
-}
-
-
-def _hair_export_colors(reference, data, tier, outline_width_mode, no_outline_vertices):
-    """安全 hair COLOR：写常量描边 RGB，参考拷贝 G低 LUT 行、B低宽度及 A高 rim 等字段。"""
-    if reference.data.color_attributes.get("COLOR") is None:
-        raise ValueError("参考网格没有 COLOR 属性,无法拷贝 hair 的 LUT 行/描边宽度/rim mask(请重新导入带权重参考模型)")
-    ref_colors = _vertex_colors(reference.data)
-    # 原版在同一坐标上常有多个顶点、COLOR.A（rim 遮罩）各不相同（hume-base-0000 是 2327 组）。
-    # 按最近点取色会随机挑到别的副本，10% 顶点 rim 错位。作者网格就是参照的副本（顶点数相等、
-    # 逐顶点坐标一致）时直接按索引抄，一个都不会错；不是副本才退回最近点。
-    same_topology = False
-    author_mesh = _author_mesh(bpy.context)
-    if author_mesh is not None and len(author_mesh.data.vertices) == len(reference.data.vertices):
-        import numpy as np
-        a = np.empty(len(author_mesh.data.vertices) * 3, dtype=np.float32)
-        b = np.empty(len(reference.data.vertices) * 3, dtype=np.float32)
-        author_mesh.data.vertices.foreach_get("co", a)
-        reference.data.vertices.foreach_get("co", b)
-        same_topology = bool(np.abs(a - b).max() < 1e-5)
-    tree = KDTree(len(reference.data.vertices))
-    for index, vertex in enumerate(reference.data.vertices):
-        tree.insert(core._to_unity(reference.matrix_world @ vertex.co), index)
-    tree.balance()
-    # R 字节和 G 高位不只是描边色：它们选发型着色的 LUT 行。hume-base-0000 原版是 (2,0,0)，
-    # 四个常量档里没有这一行，套「深色发」(0,0,1) 整头发就从浅棕变深红。发型本身不换色时
-    # 选「沿用参照」，整套按最近参照顶点拷，一个字节都不改。
-    use_reference = tier == "REFERENCE"
-    r_high, r_low, g_high = (0, 0, 0) if use_reference else HAIR_OUTLINE_TIERS[tier]
-    r_byte = r_high * 16 + r_low
-    colors = []
-    for index, position in enumerate(data["vertices"]):
-        if same_topology:
-            nearest = data["vertexIndices"][index]
-        else:
-            _, nearest, _ = tree.find(position)
-        ref_r, ref_g, ref_b, ref_a = ref_colors[nearest]
-        b8 = core._safe_unorm8(ref_b)
-        if outline_width_mode == "DISABLE_ALL" or data["vertexIndices"][index] in no_outline_vertices:
-            b8 &= 0xF0
-        g8 = core._safe_unorm8(ref_g)
-        colors.append((
-            (core._safe_unorm8(ref_r) if use_reference else r_byte) / 255.0,
-            (g8 if use_reference else g_high * 16 + (g8 & 0x0F)) / 255.0,
-            b8 / 255.0,
-            core._safe_unorm8(ref_a) / 255.0,
-        ))
-    return colors, {
-        "method": ("hair_reference_index" if same_topology else "hair_reference_nn") if use_reference
-                  else "hair_outline_constant_plus_reference_nn",
-        "sameTopology": same_topology,
-        "outlineTier": tier,
-        "outlineNibbles": None if use_reference else [r_high, r_low, g_high],
-        "referenceVertices": len(reference.data.vertices),
-        "totalVertices": len(colors),
-    }
-
-
-# hairprop 的原版 section/COLOR 可不同；任意新拓扑的安全 fallback 按材质槽写常量：
-# metal=(3,3,3)+A高9/15，布件=(0,0,0)+A高0，B低=8。A高控制 rim/backlight，
-# B低控制 outline；这里的整字节 144/8 只是所选编码，不是 shader 的二值字段定义。
-HAIRPROP_OUTLINE_BY_CLASS = {
-    "metal": ((3, 3, 3), 144),
-    "skin": ((1, 0, 0), 0),
-}
-HAIRPROP_OUTLINE_DEFAULT = ((0, 0, 0), 0)
-HAIRPROP_OUTLINE_WIDTH = 8
-
-
-def _hairprop_export_colors(obj, data, outline_width_mode, no_outline_vertices):
-    """hairprop 安全 COLOR：逐材质槽写描边 RGB、B低宽度和 A高 rim mask。"""
-    per_slot = {}
-    for index, slot in enumerate(obj.material_slots):
-        key = getattr(slot.material, "gmi_material_class", "cloth") if slot.material else "cloth"
-        (r_high, r_low, g_high), a8 = HAIRPROP_OUTLINE_BY_CLASS.get(key, HAIRPROP_OUTLINE_DEFAULT)
-        per_slot[index] = (r_high * 16 + r_low, g_high * 16, a8)
-    default = (0, 0, HAIRPROP_OUTLINE_DEFAULT[1])
-    colors = []
-    class_counts = {}
-    for index, slot_index in enumerate(data["materials"]):
-        r8, g8, a8 = per_slot.get(int(slot_index), default)
-        b8 = HAIRPROP_OUTLINE_WIDTH
-        if outline_width_mode == "DISABLE_ALL" or data["vertexIndices"][index] in no_outline_vertices:
-            b8 = 0
-        colors.append((r8 / 255.0, g8 / 255.0, b8 / 255.0, a8 / 255.0))
-        class_counts[int(slot_index)] = class_counts.get(int(slot_index), 0) + 1
-    return colors, {
-        "method": "hairprop_outline_constant_per_slot",
-        "slotOutlineBytes": {str(k): list(v) for k, v in per_slot.items()},
-        "slotVertexCounts": {str(k): v for k, v in class_counts.items()},
-        "totalVertices": len(colors),
-    }
-
-
-def _apply_semantic_weight_correction(target, reference, old_dominant):
-    reference_groups = {group.index: group.name for group in reference.vertex_groups}
-    semantic_names = _semantic_bone_names(reference_groups.values())
-    reference_weights = []
-    candidates = {name: [] for name in semantic_names}
-    for vertex in reference.data.vertices:
-        weights = {
-            reference_groups[item.group]: float(item.weight)
-            for item in vertex.groups if item.weight > 0.0
-        }
-        reference_weights.append(weights)
-        for name in semantic_names:
-            if weights.get(name, 0.0) > 0.05:
-                candidates[name].append(vertex.index)
-    trees = {}
-    for name, indices in candidates.items():
-        if not indices:
-            continue
-        tree = KDTree(len(indices))
-        for slot, vertex_index in enumerate(indices):
-            tree.insert(reference.matrix_world @ reference.data.vertices[vertex_index].co, slot)
-        tree.balance()
-        trees[name] = (tree, indices)
-    target_groups = {group.name: group for group in target.vertex_groups}
-    corrected = {}
-    for vertex in target.data.vertices:
-        semantic = old_dominant[vertex.index]
-        if semantic not in trees:
-            continue
-        tree, indices = trees[semantic]
-        _, slot, _ = tree.find(target.matrix_world @ vertex.co)
-        source_weights = reference_weights[indices[slot]]
-        for item in list(vertex.groups):
-            target.vertex_groups[item.group].remove([vertex.index])
-        for name, weight in source_weights.items():
-            target_groups[name].add([vertex.index], weight, "REPLACE")
-        corrected[semantic] = corrected.get(semantic, 0) + 1
-    return corrected
-
-
-def _write_weight_risk_attributes(target, reference, risk_distance, old_dominant):
-    vertices = [reference.matrix_world @ vertex.co for vertex in reference.data.vertices]
-    faces = [tuple(poly.vertices) for poly in reference.data.polygons]
-    tree = BVHTree.FromPolygons(vertices, faces, all_triangles=True)
-    semantic_names = _semantic_bone_names(old_dominant)
-    distances, risks = [], []
-    for vertex, dominant in zip(target.data.vertices, old_dominant):
-        _, _, _, distance = tree.find_nearest(target.matrix_world @ vertex.co)
-        distance = float(distance or 0.0)
-        risk = min(1.0, distance / risk_distance)
-        if dominant in semantic_names:
-            risk = max(risk, 0.75)
-        distances.append(distance)
-        risks.append(risk)
-    attribute = target.data.color_attributes.get("GMI_WEIGHT_RISK")
-    if attribute:
-        target.data.color_attributes.remove(attribute)
-    attribute = target.data.color_attributes.new(
-        name="GMI_WEIGHT_RISK", type="FLOAT_COLOR", domain="POINT"
-    )
-    attribute.data.foreach_set(
-        "color", [value for risk in risks for value in (risk, 1.0 - risk, 0.0, 1.0)]
-    )
-    review = target.vertex_groups.get("GMI_REVIEW_HIGH_RISK")
-    if review:
-        target.vertex_groups.remove(review)
-    review = target.vertex_groups.new(name="GMI_REVIEW_HIGH_RISK")
-    indices = [index for index, risk in enumerate(risks) if risk >= 0.75]
-    if indices:
-        review.add(indices, 1.0, "REPLACE")
-    ordered = sorted(distances)
-    p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))] if ordered else 0.0
-    return {
-        "maxDistance": max(distances, default=0.0),
-        "meanDistance": sum(distances) / len(distances) if distances else 0.0,
-        "p95Distance": p95,
-        "reviewVertices": len(indices),
-    }
+def has_native_body_streams(obj):
+    """Only trust imported GMI point attributes, never an arbitrary RGB layer."""
+    if not obj or obj.type!='MESH' or obj.get('gmi_component_id')!='body':
+        return False
+    mesh=obj.data
+    if (obj.get('gmi_source_vertex_count')!=len(mesh.vertices)
+            or obj.get('gmi_source_index_count')!=len(mesh.loops)):
+        return False
+    for key,kind in [('COLOR','FLOAT_COLOR'),('GMI_TANGENT','FLOAT_VECTOR'),('GMI_TANGENT_W','FLOAT')]:
+        attr=mesh.attributes.get(key)
+        if not attr or attr.domain!='POINT' or attr.data_type!=kind:
+            return False
+    return True
 
 
 def _inverse_skin_export_data(
     obj, bone_map, source_bind, remap=None, fallback_bone="", source_rig_weights=False,
     outline_width_mode="DISABLE_ALL", vertex_color_mode="MATERIAL_PRESET",
-    color_per_slot=None,
+    color_per_slot=None, auto_body=False,
 ):
     """Expand triangle loops, resolve groups and generate target->source bind corrections."""
     mesh = obj.data
@@ -1646,7 +1367,7 @@ def _inverse_skin_export_data(
         raise ValueError("带权重 GPU 导出前请先三角化网格")
     remap = remap or {}
     if fallback_bone and fallback_bone not in bone_map:
-        raise ValueError(f"兜底骨骼不在配置档中：{fallback_bone}")
+        raise ValueError(f"兜底骨骼不在目标中：{fallback_bone}")
     group_names = {group.index: group.name for group in obj.vertex_groups}
     weighted_group_indices = {
         item.group
@@ -1751,7 +1472,7 @@ def _inverse_skin_export_data(
     # 这两项还在，直接用原版值：下面按位置平均出来的"平滑法线"与原版差 >5° 的顶点占 44%
     # （分组算法不同），描边挤出方向随之变。有原版就抄原版。
     source_tangent = None
-    if "GMI_TANGENT" in mesh.attributes and "GMI_TANGENT_W" in mesh.attributes \
+    if not auto_body and "GMI_TANGENT" in mesh.attributes and "GMI_TANGENT_W" in mesh.attributes \
             and mesh.attributes["GMI_TANGENT"].domain == "POINT":
         import numpy as np
         xyz = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
@@ -1760,7 +1481,7 @@ def _inverse_skin_export_data(
         mesh.attributes["GMI_TANGENT_W"].data.foreach_get("value", w)
         source_tangent = (xyz.reshape(-1, 3), w)
     tangents_ready = False
-    if uv0_layer is not None:
+    if uv0_layer is not None and not auto_body:
         try:
             mesh.calc_tangents(uvmap=uv0_layer_name)
             tangents_ready = True
@@ -1823,7 +1544,7 @@ def _inverse_skin_export_data(
                 truncated_weight += sum(value[2] for value in ordered[4:])
                 ordered = ordered[:4]
             if not ordered:
-                raise ValueError(f"顶点 {loop.vertex_index} 没有可导出的配置档兼容权重")
+                raise ValueError(f"顶点 {loop.vertex_index} 没有可导出的目标兼容权重")
             expanded_index = len(vertices)
             face.append(expanded_index)
             vertices.append(position); normals.append(normal); tangents.append(tangent)
@@ -1848,12 +1569,12 @@ def _inverse_skin_export_data(
             + "。这些骨上的权重进不了包。三条出路：\n"
               "  · 骨名没认出来 → 「骨骼映射表」里指定目标骨；\n"
               "  · 是装饰/物理骨 → 在表里给它选装饰物理策略（刚性/自建摇物链/跟裙摆）；\n"
-              "  · 承重关节源模型压根没有 → 点「从相邻骨劈权重」")
+              "  · 源模型缺少承重关节时，请先在作者模型中补骨并分配权重")
     # 学马仕描边 VS(e0ceaa85)沿 TANGENT.xyz 挤出描边(NORMAL 通道不参与描边),
     # 且原版 TANGENT 并非 UV 切线,而是逐顶点"平滑法线"(同坐标顶点法线平均,cos≈0.6)。
     # 自定义网格若把 UV 切线写进 TANGENT,描边会沿表面方向挤出 → 整圈不可见。
     # 故这里按位置+材质合并法线得到平滑法线,写入 TANGENT.xyz(w=1,与原版一致),让描边外扩。
-    if vertices and source_tangent is None:
+    if vertices and source_tangent is None and not auto_body:
         smoothed_tangents = list(tangents)
         for indices in tangent_groups.values():
             if len(indices) == 1:
@@ -1892,29 +1613,43 @@ def _inverse_skin_export_data(
 
 
 def _prepare_bundle_export_data(context, obj, scene, component_id=None):
+    from . import studio
+    if obj.get("gmi_native_reference"):
+        raise ValueError("组合底模为线框参考，请指定实际制作的作者网格")
+    if obj.get("gmi_pose_preview"):
+        raise ValueError("姿势仅在预览中，请先应用到副本或返回原件再导出")
     component_id = component_id or _object_component_id(obj, scene)
     _sync_object_mesh_data(context, obj)
-    profile_dir = bpy.path.abspath(scene.gmi_profile_dir)
     resolved = _resolve_body_json_library(scene, component_id)
     skeleton_path = Path(resolved.get("skeletonJson") or "")
     if not skeleton_path.is_file():
-        raise ValueError("缺少带骨架的 Mesh JSON；请先完成配置档或重新导入带骨架资源")
-    bone_map = core.inverse_skin_bone_map(profile_dir, skeleton_path, component_id)
+        raise ValueError("缺少目标骨架，请检查资源库")
     skeleton = core.load_json(skeleton_path)
+    bone_map = core.skeleton_bone_map(skeleton)
     source_bind = {
         node["name"]: _bind_pose_matrix(node["bindPose"]).inverted()
         for node in skeleton["nodes"] if node.get("weightedIndex") is not None
     }
+    from . import base_builder
+    native_nodes, native_poses = _extend_bundle_skeleton(
+        skeleton, bone_map, source_bind, {"newBones": base_builder.extension(scene, component_id)})
     # 闸门 0：面朝里。几何事实，最先查——它一错，画面上什么都对不上，而所有数据尺子全绿。
     inverted = core.inverted_mesh_error(_mesh_signed_volume(obj))
     if inverted:
         raise ValueError(inverted)
     # 一行横跨多个骨族还下了物理指令。**只提醒不拦**：这是对作者意图的猜测，不是确定的
     # 缺陷 —— 作者可能真想让这一组一起动。误报过一次（一个蝴蝶结被判成横跨 5 族）。
-    _mixed_family_note[0] = core.mixed_family_directive_error(
-        core.mixed_family_directive_rows(
-            [(_row_label(item), item.strategy, row_bones(item))
-             for item in _mapping_rows(scene)]))
+    from . import studio
+    profiled=set(studio.source_members(obj)) | studio.native_names(obj)
+    direct=[]
+    for item in _mapping_rows(scene):
+        grouped={}
+        for name,decision in _row_member_decisions(item).items():
+            if decision["target"] or (decision["strategy"]=="integrate" and name in profiled):
+                continue
+            grouped.setdefault(decision["strategy"],[]).append(name)
+        direct.extend((_row_label(item),strategy,names) for strategy,names in grouped.items())
+    _mixed_family_note[0] = core.mixed_family_directive_error(core.mixed_family_directive_rows(direct))
     remap, remap_report = _resolve_source_bone_remap(obj, bone_map, scene, skeleton)
     # 闸门 0.8：并进游戏衣物骨、子骨却还留在 mod 骨架里 → 整支子树被外来物理拽走。
     orphans = core.orphaned_subtree_error(core.orphaned_subtree_merges(
@@ -1999,11 +1734,17 @@ def _prepare_bundle_export_data(context, obj, scene, component_id=None):
     extra_nodes, extra_bind_poses = _extend_bundle_skeleton(
         skeleton, bone_map, source_bind, remap_report.get("newBones") or {}
     )
+    mode=scene.gmi_vertex_color_mode if component_id=="body" else "MATERIAL_PRESET"
+    auto_body = component_id=="body" and not has_native_body_streams(obj)
+    legacy_source = auto_body and mode=="SOURCE"
+    if component_id=="body":
+        mode="MATERIAL_PRESET" if auto_body and not legacy_source else "SOURCE"
     data = _inverse_skin_export_data(
         obj, bone_map, source_bind, remap, scene.gmi_unmapped_bone_fallback.strip(),
         source_rig_weights=True,
-        outline_width_mode=scene.gmi_outline_width_mode,
-        vertex_color_mode=scene.gmi_vertex_color_mode,
+        outline_width_mode="KEEP",
+        auto_body=auto_body,
+        vertex_color_mode=mode,
         color_per_slot=_material_slot_color_map(obj),
     )
     # 老 blend 迁移：参照体是按旧坐标约定导进来的话，它的左右和现在相反，
@@ -2017,7 +1758,7 @@ def _prepare_bundle_export_data(context, obj, scene, component_id=None):
         data_convention_note = (
             f"场景里的带权重参照体「{stale_reference.name}」是按旧坐标约定（v1）导入的，"
             f"当前是 v{core.COORDINATE_CONVENTION} —— 旧约定漏了左右手系那次反射，"
-            "那份参照体的左右和现在相反。「从相邻骨劈权重」和跨节权重过渡带都拿它当基线，"
+            "那份参照体的左右和现在相反。跨节权重过渡带检查会使用它作为参考，"
             "结果会全错。请回阶段 1 重新导入参照。")
     else:
         data_convention_note = None
@@ -2030,20 +1771,30 @@ def _prepare_bundle_export_data(context, obj, scene, component_id=None):
         except Exception:
             reference = None
         vanilla_ratios = None
-        if reference is not None:
+        if reference is not None and not data_convention_note:
             vanilla_arm = next((m.object for m in reference.modifiers
                                 if m.type == "ARMATURE" and m.object), None)
             vanilla_ratios = core.chain_blend_ratio(
                 _vertex_influences(reference), _vanilla_chain_node_map(vanilla_arm))
-        data["chain_blend_note"] = core.chain_blend_note(core.chain_blend_findings(
-            # 不传 remap：新骨用的就是源骨名，而 remap 里新骨的值是 None，
-            # `.get(name, name)` 会把它们全折成 None 这一个键。
-            core.chain_blend_ratio(_vertex_influences(obj),
-                                   _chain_node_map(new_bone_list)),
-            vanilla_ratios))
+        # Report source names, so artists can locate the actual groups.
+        aliases={b["name"]:b["sourceName"] for b in new_bone_list if b.get("sourceName")}
+        nodes={aliases.get(n,n):(aliases.get(root,root),depth)
+               for n,(root,depth) in _chain_node_map(new_bone_list).items()}
+        ratios=core.chain_blend_ratio(_vertex_influences(obj),nodes)
+        hits=core.chain_blend_findings(ratios,vanilla_ratios)
+        counts={}
+        for name in weighted_names:
+            if name in nodes:
+                root=nodes[name][0]
+                counts[root]=counts.get(root,0)+1
+        singles=[r["chain"] for r in hits if counts.get(r["chain"])==1]
+        note=core.chain_blend_note([r for r in hits if r["chain"] not in singles])
+        if singles:
+            note=(note or "")+" 单节承重，请核对是否需要整条刚性摆动："+"、".join(singles)
+        data["chain_blend_note"]=note
     data["convention_note"] = data_convention_note
-    data["bundle_extra_skeleton_nodes"] = extra_nodes
-    data["bundle_extra_bind_poses"] = extra_bind_poses
+    data["bundle_extra_skeleton_nodes"] = native_nodes + extra_nodes
+    data["bundle_extra_bind_poses"] = native_poses + extra_bind_poses
     # 这里是模块级函数，报警交给算子统一发（见 export_bundle_source 里的 anchor_only_note）
     anchor_note = core.anchor_only_chain_note(
         new_bone_report.get("anchorOnlyChains"),
@@ -2059,38 +1810,20 @@ def _prepare_bundle_export_data(context, obj, scene, component_id=None):
         if sanity:
             failed, unmeasured, report = sanity
             data["bind_sanity"] = {"failed": failed, "unmeasured": unmeasured, "detail": report}
-    if component_id == "hair":
-        reference = _profile_weight_reference(context, "hair")
-        if reference.get("gmi_component_id") != "hair":
-            raise ValueError("场景中的带权重参考模型不是 hair,无法拷贝 hair 顶点色语义")
-        no_outline = set()
-        if scene.gmi_outline_width_mode == "RISK_ONLY":
-            no_outline = (
-                _vertex_group_indices(obj, "GMI_NO_OUTLINE")
-                | _vertex_group_indices(obj, "GMI_REVIEW_HIGH_RISK")
-            )
-        data["colors"], _ = _hair_export_colors(
-            reference, data, scene.gmi_hair_outline_tier,
-            scene.gmi_outline_width_mode, no_outline,
-        )
-    elif component_id == "hairprop":
-        no_outline = set()
-        if scene.gmi_outline_width_mode == "RISK_ONLY":
-            no_outline = (
-                _vertex_group_indices(obj, "GMI_NO_OUTLINE")
-                | _vertex_group_indices(obj, "GMI_REVIEW_HIGH_RISK")
-            )
-        data["colors"], _ = _hairprop_export_colors(
-            obj, data, scene.gmi_outline_width_mode, no_outline,
-        )
-    elif scene.gmi_vertex_color_mode == "BASECOLOR":
-        data["colors"], _ = _synthesize_export_native_colors(
-            profile_dir, component_id, data,
-            _scene_texture_path(scene, component_id, "base_color"),
-            _material_slot_color_map(obj),
-        )
-    elif scene.gmi_vertex_color_mode == "CONSTANT_BLACK":
-        data["colors"] = _black_outline_colors(data["colors"])
+    studio.apply_ink(obj, data)
+    data["render_native"] = True
+    data["render_transfer"] = False
+    data["measure_joints"] = component_id == "body" and getattr(scene,"gmi_measure_motion",False)
+    data["auto_body"] = auto_body
+    if auto_body:
+        data["outline_reader"] = lambda path: _load_image_rgba8_top_down(bpy.path.abspath(str(path)))[0][::-1]
+    attr = obj.data.attributes.get("GMI_COLOR_MASK")
+    data["render_masks"] = [(5 if legacy_source else 0) | (int(attr.data[i].value) if attr is not None else 0)
+                            for i in data["vertexIndices"]]
+    if component_id in ("hair", "hairprop"):
+        data["auto_hair"] = True
+        data["render_keep_tangent"] = ("GMI_TANGENT" in obj.data.attributes and
+                                       "GMI_TANGENT_W" in obj.data.attributes)
     return component_id, resolved, data
 
 
@@ -2122,7 +1855,19 @@ def _bundle_texture_sources(obj, scene, component_id, group_alpha=None):
     result = []
     for slot in sorted(slot_alpha):
         use_native = slot_alpha.get(slot) == "NATIVE_CO"
-        sources = native if use_native else main
+        sources = dict(native if use_native else main)
+        if component_id == "hairprop":
+            active_slots = {p.material_index for p in obj.data.polygons}
+            for semantic in main:
+                custom = {getattr(s.material,"gmi_section_"+semantic,"")
+                          for i,s in enumerate(obj.material_slots) if i in active_slots and s.material
+                          and getattr(s.material,"gmi_prop_segment",0) == slot
+                          and getattr(s.material,"gmi_alpha_mode","OPAQUE") == "OPAQUE"}
+                custom.discard("")
+                if len(custom)>1:
+                    raise ValueError(f"发饰第 {slot} 段有多套 {semantic}，请拆分目标段或共用图集")
+                if custom:
+                    sources[semantic] = custom.pop()
         for prop, semantic, suffix in properties:
             source = sources[semantic]
             if not source:
@@ -2138,7 +1883,29 @@ def _bundle_texture_sources(obj, scene, component_id, group_alpha=None):
                 "source": source,
                 "filename": f"{component_id}_slot{slot}_{suffix}.png",
             })
+    if component_id == "hair" and getattr(scene,"gmi_hhl",""):
+        if not (scene.gmi_t1_a_file or main["packedMask"]):
+            raise ValueError("发丝高光需要配套的 t1.A 遮罩或自带 Alpha 的 t1 图")
+        result.append(dict(materialSlot=0,property="_HighlightMap",semantic="highlight",
+                           source=scene.gmi_hhl,filename="hair_slot0_t6.png"))
     return result
+
+
+def _override_export_alpha(path, mask=None, verify=False):
+    vendored_unitypy()
+    from PIL import Image
+    with Image.open(path) as png:
+        image = png.convert("RGBA")
+    if mask:
+        with Image.open(bpy.path.abspath(mask)) as source:
+            if source.size != image.size:
+                raise ValueError("发丝高光遮罩必须与 t1 同尺寸")
+            image.putalpha(source.convert("RGB").getchannel("R"))
+    elif not verify:
+        image.putalpha(0)
+    if verify and not image.getchannel("A").getbbox():
+        raise ValueError("发丝高光遮罩全黑，t6 不会显示，请检查 t1.A 或指定遮罩")
+    image.save(path)
 
 
 def _export_bundle_png(source, destination):
@@ -2280,296 +2047,25 @@ def _create_armature(context, mesh_obj, data):
     return armature_obj
 
 
-class GMI_OT_import_profile_object(Operator):
-    bl_idname = "gmi.import_profile_object"
-    bl_label = "导入配置档全部对象（排错）"
-    bl_description = "一次导入抓帧参考、带权重参考和复核顶点组，用于排查配置档问题；正常流程用「导入参考模型与骨架」即可"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        scene = context.scene
-        profile_dir, capture_dir, _ = _scene_paths(scene)
-        try:
-            profile_set = core.load_profile_set(profile_dir)
-            profile = profile_set["profile"]
-            component = core.component_by_id(profile, _scene_component_id(scene))
-            resolved = _resolve_body_json_library(scene)
-            mesh_path = Path(resolved["meshJson"])
-            skeleton_path = Path(resolved["skeletonJson"])
-
-            reference_collection = _collection(context, "GMI_配置档参考")
-            author_collection = _collection(context, "GMI_作者模型")
-            export_collection = _collection(context, "GMI_导出对象")
-            export_collection["gmi_profile_id"] = profile["id"]
-            export_collection["gmi_component_id"] = _scene_component_id(scene)
-
-            reference_data = core.read_reference(profile_dir, _scene_component_id(scene), capture_dir)
-            reference_obj = _create_mesh(context, f"GMI_{_scene_component_id(scene)}_抓帧参考", reference_data)
-            reference_obj["gmi_profile_id"] = profile["id"]
-            reference_obj["gmi_profile_dir"] = str(profile_set["root"])
-            reference_obj["gmi_component_id"] = _scene_component_id(scene)
-            reference_obj["gmi_source_vertex_count"] = component["vertices"]
-            reference_obj["gmi_source_index_count"] = component["indices"]
-            reference_obj["gmi_source_ib_hash"] = component["ibHash"]
-            reference_obj["gmi_reference_only"] = True
-            reference_obj.display_type = "WIRE"
-            reference_obj.hide_render = True
-            _link_only_to_collection(reference_obj, reference_collection)
-
-            weighted_data = core.read_weighted_reference(mesh_path, skeleton_path)
-            weighted_obj = _create_mesh(context, f"GMI_{weighted_data['name']}_带权重参考", weighted_data)
-            armature = _create_armature(context, weighted_obj, weighted_data)
-            weighted_obj["gmi_profile_id"] = profile["id"]
-            weighted_obj["gmi_profile_dir"] = str(profile_set["root"])
-            weighted_obj["gmi_component_id"] = _scene_component_id(scene)
-            weighted_obj["gmi_source_vertex_count"] = component["vertices"]
-            weighted_obj["gmi_source_index_count"] = component["indices"]
-            weighted_obj["gmi_source_ib_hash"] = component["ibHash"]
-            weighted_obj["gmi_weighted_reference"] = True
-            weighted_obj["gmi_blend_shape_data_present"] = bool(weighted_data.get("shapes"))
-            _link_only_to_collection(weighted_obj, reference_collection)
-            _link_only_to_collection(armature, reference_collection)
-
-            context.view_layer.objects.active = weighted_obj
-            weighted_obj.select_set(True)
-            self.report(
-                {"INFO"},
-                f"已导入配置档对象：参考 {len(reference_data['vertices'])} 顶点，"
-                f"权重 {weighted_data['vertex_count']} 顶点",
-            )
-            return {"FINISHED"}
-        except Exception as exc:
-            self.report({"ERROR"}, _error_text(exc))
-            return {"CANCELLED"}
-
-
-class GMI_OT_resolve_body_json_library(Operator):
-    bl_idname = "gmi.resolve_body_json_library"
-    bl_label = "仅匹配资源库"
-    bl_description = "只做资源库匹配：按制作目标找到原模型 JSON 与骨架 JSON 并填入字段，不生成配置档；用于确认匹配到的是不是目标网格"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        try:
-            result = _resolve_body_json_library(context.scene)
-            vc = result.get("vertexCount")
-            detail = f"，{vc} 顶点 / {result.get('indexCount')} 索引" if vc else ""
-            self.report(
-                {"INFO"},
-                f"已匹配 {result['body']}（{result['match']}{detail}）",
-            )
-            return {"FINISHED"}
-        except Exception as exc:
-            self.report({"ERROR"}, _error_text(exc))
-            return {"CANCELLED"}
-
-
-class GMI_OT_extract_profile_from_frame_dump(Operator):
-    bl_idname = "gmi.extract_profile_from_frame_dump"
-    bl_label = "仅生成注入信息"
-    bl_description = "只扫描抓帧生成注入信息（Draw/VB/IB/贴图 hash），不补权重与逆算子；正常流程用「生成完整配置档」一步到位"
-
-    def execute(self, context):
-        scene = context.scene
-        capture_dir = bpy.path.abspath(scene.gmi_capture_dir)
-        output_dir = bpy.path.abspath(scene.gmi_extract_output_dir)
-        if not capture_dir:
-            self.report({"ERROR"}, "请先选择 FrameAnalysis 抓帧目录")
-            return {"CANCELLED"}
-        if not scene.gmi_body_json_library_dir:
-            self.report({"ERROR"}, "请先选择网格 JSON 资源库目录")
-            return {"CANCELLED"}
-        try:
-            if not output_dir:
-                output_dir = str(Path(capture_dir) / "GakumasMI-profile")
-            expected_vertex_count = None
-            expected_vertex_counts = []
-            if scene.gmi_body_json_library_dir and scene.gmi_body_resource:
-                hints = core.body_json_vertex_hints(
-                    bpy.path.abspath(scene.gmi_body_json_library_dir),
-                    scene.gmi_body_resource,
-                    mesh_name=core.component_mesh_name(_scene_component_id(scene)),
-                )
-                expected_vertex_counts = hints["vertexCounts"]
-                entry = hints["exact"]
-                if entry:
-                    expected_vertex_count = entry.get("vertexCount")
-            report = core.extract_profile_from_frame_dump(
-                capture_dir,
-                output_dir,
-                component_id=_scene_component_id(scene),
-                main_draw=scene.gmi_extract_draw or None,
-                expected_vertex_count=expected_vertex_count,
-                expected_vertex_counts=expected_vertex_counts,
-                body_resource=(scene.gmi_body_resource or None),
-            )
-            scene.gmi_profile_dir = output_dir
-            selected = report["selected"]
-            resource = _resolve_body_json_library(scene)
-            self.report(
-                {"INFO"},
-                f"已生成配置档：Draw {selected['draw']:06d}，"
-                f"{selected['vertices']} 顶点 / {selected['indices']} 索引"
-                f"，已匹配 {resource['body']}"
-            )
-            return {"FINISHED"}
-        except Exception as exc:
-            self.report({"ERROR"}, _error_text(exc))
-            return {"CANCELLED"}
-
-
-class GMI_OT_build_full_profile(Operator):
-    bl_idname = "gmi.build_full_profile"
-    bl_label = "生成完整配置档"
-    bl_description = "一键完成：扫描抓帧 → 匹配资源库 → 生成注入信息、参考网格、骨架与逆蒙皮算子。制作目标为发型时自动把配套发饰并入同一配置档"
-
-    def execute(self, context):
-        scene = context.scene
-        capture_dir = bpy.path.abspath(scene.gmi_capture_dir)
-        library_dir = bpy.path.abspath(scene.gmi_body_json_library_dir)
-        if not capture_dir:
-            self.report({"ERROR"}, "请先填写抓帧目录")
-            return {"CANCELLED"}
-        if not library_dir:
-            self.report({"ERROR"}, "请先填写网格 JSON 资源库目录")
-            return {"CANCELLED"}
-        try:
-            output_dir = bpy.path.abspath(scene.gmi_extract_output_dir)
-            if not output_dir:
-                output_dir = str(Path(capture_dir) / "GakumasMI-profile")
-            component_id = scene.gmi_component_id
-            expected_vertex_count = None
-            expected_vertex_counts = []
-            if scene.gmi_body_resource:
-                hints = core.body_json_vertex_hints(
-                    library_dir,
-                    scene.gmi_body_resource,
-                    mesh_name=core.component_mesh_name(component_id),
-                )
-                expected_vertex_counts = hints["vertexCounts"]
-                entry = hints["exact"]
-                if entry:
-                    expected_vertex_count = entry.get("vertexCount")
-            # ① 注入信息
-            core.extract_profile_from_frame_dump(
-                capture_dir, output_dir,
-                component_id=component_id,
-                main_draw=scene.gmi_extract_draw or None,
-                expected_vertex_count=expected_vertex_count,
-                expected_vertex_counts=expected_vertex_counts,
-                body_resource=(scene.gmi_body_resource or None),
-            )
-            # ②结构数据 + ③逆算子（可选指定目标资源以消歧）
-            report = core.complete_inverse_skin_profile(
-                output_dir, library_dir, component_id,
-                body_resource=(scene.gmi_body_resource or None),
-            )
-            if component_id == "hair":
-                prop_resource = scene.gmi_body_resource or report["body"]
-                prop_hints = core.body_json_vertex_hints(
-                    library_dir, prop_resource,
-                    mesh_name=core.component_mesh_name("hairprop"),
-                )
-                with tempfile.TemporaryDirectory(prefix="gmi-hairprop-") as prop_dir:
-                    core.extract_profile_from_frame_dump(
-                        capture_dir, prop_dir, component_id="hairprop",
-                        expected_vertex_count=(prop_hints.get("exact") or {}).get("vertexCount"),
-                        expected_vertex_counts=prop_hints["vertexCounts"],
-                        body_resource=prop_resource,
-                    )
-                    core.complete_inverse_skin_profile(
-                        prop_dir, library_dir, "hairprop",
-                        body_resource=prop_resource,
-                    )
-                    core.merge_profile_component(output_dir, prop_dir, "hairprop")
-            scene.gmi_profile_dir = output_dir
-            naming = "骨架名" if report["boneNaming"] == "skeleton" else "骨骼hash(合成骨架)"
-            self.report(
-                {"INFO"},
-                f"完整配置档已生成 → {output_dir}；匹配 {report['body']}（{report['match']}，{naming}），"
-                f"{report['vertexCount']} 顶点 / {report['weightedBoneCount']} 骨骼，"
-                f"不可观测骨 {len(report['unobservableBones'])} 根",
-            )
-            return {"FINISHED"}
-        except Exception as exc:
-            self.report({"ERROR"}, _error_text(exc))
-            return {"CANCELLED"}
-
-
-class GMI_OT_update_profile_from_frame_dump(Operator):
-    bl_idname = "gmi.update_profile_from_frame_dump"
-    bl_label = "换新抓帧更新配置档"
-    bl_description = "用新的 FrameAnalysis 重新校验 VB/IB/贴图 hash 并写回配置档；游戏更新导致 hash 变化时用这个，不必重做配置档"
-
-    def execute(self, context):
-        scene = context.scene
-        profile_dir = bpy.path.abspath(scene.gmi_profile_dir)
-        capture_dir = bpy.path.abspath(scene.gmi_capture_dir)
-        if not capture_dir:
-            self.report({"ERROR"}, "请先选择 FrameAnalysis 抓帧目录")
-            return {"CANCELLED"}
-        try:
-            report = core.update_profile_capture_from_frame_dump(profile_dir, capture_dir)
-            if report["ok"]:
-                self.report(
-                    {"INFO"},
-                    f"配置档已更新：{report['fileCount']} 个文件，资源匹配完整"
-                )
-            else:
-                preview = ", ".join(report["missing"][:4])
-                suffix = " ..." if len(report["missing"]) > 4 else ""
-                self.report(
-                    {"WARNING"},
-                    f"配置档已更新，但缺 {len(report['missing'])} 项资源：{preview}{suffix}"
-                )
-            return {"FINISHED"}
-        except Exception as exc:
-            self.report({"ERROR"}, _error_text(exc))
-            return {"CANCELLED"}
-
-
-class GMI_OT_import_reference(Operator):
-    bl_idname = "gmi.import_reference"
-    bl_label = "只导入抓帧参考模型"
-    bl_description = "导入抓帧里的原始网格（保留顶点编号、无权重无骨架），用于排错比对；正常流程用「导入参考模型与骨架」"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        scene = context.scene
-        profile_dir, capture_dir, _ = _scene_paths(scene)
-        try:
-            data = core.read_reference(profile_dir, _scene_component_id(scene), capture_dir)
-            component = data["component"]
-            obj = _create_mesh(context, f"GMI_{_scene_component_id(scene)}_参考", data)
-            obj["gmi_profile_id"] = data["profile_set"]["profile"]["id"]
-            obj["gmi_profile_dir"] = str(data["profile_set"]["root"])
-            obj["gmi_component_id"] = _scene_component_id(scene)
-            obj["gmi_source_vertex_count"] = component["vertices"]
-            obj["gmi_source_index_count"] = component.get("indices", len(data["faces"]) * 3)
-            obj["gmi_source_ib_hash"] = component["ibHash"]
-            obj["gmi_reference_only"] = True
-            self.report({"INFO"}, f"已导入 {len(data['vertices'])} 个顶点 / {len(data['faces'])} 个三角面")
-            return {"FINISHED"}
-        except Exception as exc:
-            self.report({"ERROR"}, _error_text(exc))
-            return {"CANCELLED"}
-
-
 def _import_weighted_reference_component(context, component_id):
     scene = context.scene
-    profile_set = core.load_profile_set(bpy.path.abspath(scene.gmi_profile_dir))
     resolved = _resolve_body_json_library(scene, component_id)
     data = core.read_weighted_reference(Path(resolved["meshJson"]), Path(resolved["skeletonJson"]))
     obj = _create_mesh(context, f"GMI_{data['name']}_{component_id}_带权重参考", data)
+    if component_id == "hairprop":
+        for i, segment in enumerate(data.get("sections", [])):
+            count = segment["indexCount"]//3
+            material = bpy.data.materials.new(f"发饰 · 原生段 {i} · {count} 面")
+            material.gmi_prop_segment = i
+            obj.data.materials.append(material)
+            first = segment["firstByte"] // 6
+            for poly in obj.data.polygons[first:first+count]:
+                poly.material_index = i
     armature = _create_armature(context, obj, data)
-    profile = profile_set["profile"]
-    component = core.component_by_id(profile, component_id)
-    obj["gmi_profile_id"] = profile["id"]
-    obj["gmi_profile_dir"] = bpy.path.abspath(scene.gmi_profile_dir)
+    obj["gmi_reference_asset"] = resolved["body"]
     obj["gmi_component_id"] = component_id
-    obj["gmi_source_vertex_count"] = component["vertices"]
-    obj["gmi_source_index_count"] = component["indices"]
-    obj["gmi_source_ib_hash"] = component["ibHash"]
+    obj["gmi_source_vertex_count"] = data["vertex_count"]
+    obj["gmi_source_index_count"] = data["index_count"]
     obj["gmi_weighted_reference"] = True
     obj["gmi_blend_shape_data_present"] = bool(data.get("shapes"))
     return obj
@@ -2578,7 +2074,7 @@ def _import_weighted_reference_component(context, component_id):
 class GMI_OT_import_weighted_reference(Operator):
     bl_idname = "gmi.import_weighted_reference"
     bl_label = "导入参考模型与骨架"
-    bl_description = "导入被替换网格的带权重参考与骨架。它是发型描边取色和导出前绑定体检的数据源，导出前别删；制作目标为发型时同时导入发型和发饰两个参考"
+    bl_description = "导入带权重的参考网格与骨架，供绑定体检使用，导出前请保留。发型和发饰同时导入，导出时分别自动处理描边"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -2587,6 +2083,8 @@ class GMI_OT_import_weighted_reference(Operator):
             components = [_scene_component_id(scene)]
             if scene.gmi_component_id == "hair":
                 components.append("hairprop")
+            for component_id in components:
+                _resolve_body_json_library(scene, component_id)
             imported = [_import_weighted_reference_component(context, component_id) for component_id in components]
             primary = next(obj for obj in imported if obj.get("gmi_component_id") == scene.gmi_component_id)
             context.view_layer.objects.active = primary
@@ -2596,7 +2094,7 @@ class GMI_OT_import_weighted_reference(Operator):
                 "；".join(
                     f"{obj.get('gmi_component_id')} {obj['gmi_source_vertex_count']} 顶点"
                     for obj in imported
-                ) + "；已导入到同一发型 profile",
+                ) + "；已导入参考模型与骨架",
             )
             return {"FINISHED"}
         except Exception as exc:
@@ -2607,22 +2105,15 @@ class GMI_OT_import_weighted_reference(Operator):
 class GMI_OT_prepare_target(Operator):
     bl_idname = "gmi.prepare_target"
     bl_label = "准备目标参照"
-    bl_description = "按当前目标来源建立或读取配置档，然后把带权重参考模型与骨架导入场景"
+    bl_description = "从资源库读取目标网格、原版权重和骨架"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         scene = context.scene
-        if scene.gmi_target_source == "CAPTURE":
-            result = bpy.ops.gmi.build_full_profile()
-            if "FINISHED" not in result:
-                return result
-        if not str(scene.gmi_profile_dir or "").strip():
-            self.report({"ERROR"}, "请先选择已有配置档目录")
-            return {"CANCELLED"}
         result = bpy.ops.gmi.import_weighted_reference()
         if "FINISHED" in result:
             scene.gmi_workflow_stage = "MODEL"
-            self.report({"INFO"}, "目标配置档、参考模型与骨架已准备好")
+            self.report({"INFO"}, "目标参考模型与骨架已准备好")
         return result
 
 
@@ -2679,6 +2170,15 @@ def _transparent_segments(obj, component_id, target_n, materials):
     co_slots = {slot for slot, mode in modes.items() if mode == "NATIVE_CO"}
     transparent_slots = {slot for slot, mode in modes.items() if mode == "GMI_TRANSPARENT"}
     merged = core.merge_material_groups(co_slots, target_n, materials, transparent_slots)
+    if component_id == "hairprop":
+        for i, slot in enumerate(materials):
+            if slot in transparent_slots:
+                continue
+            mat = obj.material_slots[slot].material if slot < len(obj.material_slots) else None
+            group = int(getattr(mat, "gmi_prop_segment", 0))
+            if not 0 <= group < target_n:
+                raise ValueError(f"发饰槽 {slot} 指向段 {group}，目标仅有 0 到 {target_n-1} 段")
+            merged[i] = group
     groups = core.transparent_group_map(co_slots, target_n, transparent_slots)
     used = set(merged)
     entries = []
@@ -2705,7 +2205,11 @@ def _transparent_segments(obj, component_id, target_n, materials):
     # 贴图只出【作者网格真的用到的原生段】：目标资源的段数可能多于用到的段，空段照样会被
     # _bundle_submeshes 造出来但 0 面片不可见，不出条目就保留原版材质。
     transparent_ids = {item["materialSlot"] for item in entries}
-    used_groups = set(used - transparent_ids) or {0}
+    used_groups = set(used - transparent_ids)
+    if any(item["filename"].startswith(f"{component_id}_slot0_") for item in entries):
+        used_groups.add(0)
+    if not used_groups and not entries:
+        used_groups.add(0)
     # 勾了「co 图集」的半透明段引用段 1 的贴图，段 1 必须一起导出——否则 runtime 找不到
     # body_slot1_t0.png，整条拒绝（实机日志 Transparent materials refused），半透明段直接消失。
     if any(item["filename"].startswith(f"{component_id}_slot1_") for item in entries):
@@ -2771,6 +2275,14 @@ class GMI_OT_export_bundle_source(Operator):
                 )
                 for item in prop_textures:
                     item["rendererName"] = core.RENDERER_NAMES["hairprop"]
+                if scene.gmi_hhl:
+                    # Multiple prop sections often share one atlas. Reference it once to
+                    # leave available Texture2D slots in older Unity-generated templates.
+                    shared = {}
+                    for item in prop_textures:
+                        if item["semantic"] in {"baseColor","shadeColor"}:
+                            key = (item["semantic"], bpy.path.abspath(str(item["source"])))
+                            item["filename"] = shared.setdefault(key,item["filename"])
                 textures = list(textures) + prop_textures
                 extra_components.append({
                     "component_id": "hairprop", "data": prop_data,
@@ -2779,7 +2291,13 @@ class GMI_OT_export_bundle_source(Operator):
                     "material_slot_count": prop_slots,
                 })
             for item in textures:
-                _export_bundle_png(item["source"], bundle_dir / item["filename"])
+                dest = bundle_dir / item["filename"]
+                _export_bundle_png(item["source"], dest)
+                if component_id == "hair" and not item.get("rendererName"):
+                    if item["semantic"] == "baseColor" and not scene.gmi_hair_use_base_alpha:
+                        _override_export_alpha(dest)
+                    if item["semantic"] == "packedMask" and scene.gmi_hhl:
+                        _override_export_alpha(dest, scene.gmi_t1_a_file, verify=True)
             source = resolved.get("body") or Path(resolved["meshJson"]).parent.name
             package = core.write_bundle_source(
                 output_root, package_id, source, component_id,
@@ -2828,13 +2346,17 @@ class GMI_OT_export_bundle_source(Operator):
                 self.report({"WARNING"}, "绑定体检无法评估（"
                             + "、".join(sanity["unmeasured"])
                             + " 没有可测顶点）：作者骨名可能没映射到游戏骨名，别当通过")
+            from . import base_builder
+            output_bundle = Path(output_root) / package_id / f"{package_id}.bundle"
+            base_builder.publish(scene, bundle_dir, output_bundle)
             if not self.also_patch:
+                _report_package(self,scene,bundle_dir)
                 self.report({"INFO"}, f"已导出 bundle 源 {package}")
                 return {"FINISHED"}
-            output_bundle = Path(output_root) / package_id / f"{package_id}.bundle"
             _run_bundle_patch(scene, bundle_dir, output_bundle,
                               asset_id=str(resolved.get("body") or ""))
             output_manifest = _publish_runtime_manifest(bundle_dir, output_bundle)
+            _report_package(self,scene,bundle_dir,output_bundle)
             self.report(
                 {"INFO"},
                 f"已导出并打包 bundle {output_bundle}；mod.json {output_manifest}",
@@ -2894,8 +2416,17 @@ class GMI_OT_create_body_material_template(Operator):
                 ("co t1 混合遮罩", scene.gmi_opacity_packed_mask_file, (-950, 0)),
                 ("co t4 暗面材质 / ShadeMap", scene.gmi_opacity_shade_color_file, (-950, -200)),
             ))
-        for label, path, location in textures:
+        source = obj.active_material
+        preview_nodes = []
+        for index,(label, path, location) in enumerate(textures):
+            if index < 3 and source:
+                if component_id == "hairprop":
+                    path = getattr(source,"gmi_section_"+("baseColor","packedMask","shadeColor")[index]) or path
+                if component_id == "body" and (source.gmi_alpha_mode == "NATIVE_CO" or
+                        (source.gmi_alpha_mode == "GMI_TRANSPARENT" and source.gmi_transparent_co_atlas)):
+                    path = textures[index+3][1]
             node = nodes.new(type="ShaderNodeTexImage")
+            preview_nodes.append(node)
             node.label = label
             node.name = f"GMI_{label.split()[0]}"
             node.location = location
@@ -2903,13 +2434,21 @@ class GMI_OT_create_body_material_template(Operator):
                 absolute = bpy.path.abspath(path)
                 if Path(absolute).is_file():
                     try:
-                        node.image = bpy.data.images.load(absolute, check_existing=True)
+                        node.image = bpy.data.images.load(absolute, check_existing=False)
                     except RuntimeError:
                         pass
-        if obj.data.materials:
-            obj.data.materials[0] = material
-        else:
+        from . import studio
+        studio.preview_material(material,preview_nodes,scene,component_id,source)
+        if source:
+            # Keep export settings on the preview slot. Preserve the old material for restoration.
+            for prop in source.bl_rna.properties:
+                if prop.identifier.startswith("gmi_") and not prop.is_readonly:
+                    setattr(material,prop.identifier,getattr(source,prop.identifier))
+            material["gmi_original"] = source.get("gmi_original",source)
+        if not obj.data.materials:
             obj.data.materials.append(material)
+        else:
+            obj.active_material = material
         self.report({"INFO"}, f"已创建{target_name}预览材质；游戏绑定仍以导出时 t0/t1/t4 为准")
         return {"FINISHED"}
 
@@ -3146,7 +2685,7 @@ class GMI_OT_bake_material_maps(Operator):
             3: scene.gmi_t1_a_file,
         }
         channel_maps = {}
-        for channel, file_path in channel_files.items():
+        for channel, file_path in (() if component_id == "hairprop" else channel_files.items()):
             if not file_path:
                 continue
             resolved = bpy.path.abspath(file_path)
@@ -3159,6 +2698,11 @@ class GMI_OT_bake_material_maps(Operator):
                 )
                 return {"CANCELLED"}
             channel_maps[channel] = _rgba8_to_mask_channel(rgba8)
+        if component_id != "hairprop" and getattr(scene,"gmi_roughness","") and 1 not in channel_maps:
+            rgba8, cw, ch = _load_image_rgba8_top_down(bpy.path.abspath(scene.gmi_roughness))
+            if (cw,ch) != (width,height):
+                raise ValueError("粗糙度和基础色图集尺寸必须一致")
+            channel_maps[1] = 255 - rgba8[...,0]
         channel_summary = core.apply_packed_mask_channel_overrides(t1, id_map, channel_maps)
 
         out = Path(tempfile.gettempdir())
@@ -3382,6 +2926,7 @@ class GMI_bone_map_item(bpy.types.PropertyGroup):
             ("reject", "拒绝导出",
              "这根骨处理不了，**禁止导出**：点导出会被拦下并点名它。"
              "用在「还没想清楚怎么办、但绝不能静默出包」的骨上"),
+            ("follow_named", "跟指定骨", "在覆盖为中选择目标骨"),
         ],
         default="auto",
         update=_bone_map_child_setting_updated,
@@ -3414,9 +2959,11 @@ def _bone_map_context(context):
     resolved = _resolve_body_json_library(scene, component_id)
     skeleton_path = Path(resolved.get("skeletonJson") or "")
     if not skeleton_path.is_file():
-        raise ValueError("缺少带骨架的 Mesh JSON；请先完成步骤①的配置档")
-    bone_map = core.inverse_skin_bone_map(
-        bpy.path.abspath(scene.gmi_profile_dir), skeleton_path, component_id)
+        raise ValueError("缺少带骨架的 Mesh JSON；请先完成步骤①的目标")
+    bone_map = core.skeleton_bone_map(core.load_json(skeleton_path))
+    from . import base_builder
+    for bone in base_builder.extension(scene, component_id):
+        bone_map.setdefault(bone["name"], max(bone_map.values(), default=-1)+1)
     return obj, bone_map, _preset_bone_remap(obj, bone_map, scene)
 
 
@@ -3440,6 +2987,8 @@ class GMI_OT_build_bone_map(Operator):
         scene.gmi_bone_map_only_undecided = bool(self.only_unmapped)
         # 逐骨保存父组决定 + 子覆盖。展开出来的子行只是视图，真实状态都已写回父组 JSON；
         # 重扫后按结构重新建树，再把同一结构组内的多数决定作为父设置、少数决定放回子覆盖。
+        from . import studio
+        native_members = studio.native_names(obj) | set(studio.source_members(obj))
         kept_decisions = {
             name: decision
             for item in _mapping_rows(scene)
@@ -3524,6 +3073,8 @@ class GMI_OT_build_bone_map(Operator):
             signatures = {}
             for name in members:
                 decision = kept_decisions.get(name) or {}
+                if name in native_members and not decision.get("target") and decision.get("strategy","auto") == "auto":
+                    decision = dict(decision, strategy="integrate")
                 signature = (
                     str(decision.get("target") or ""),
                     str(decision.get("strategy") or "auto"),
@@ -3555,7 +3106,7 @@ class GMI_OT_build_bone_map(Operator):
                         "target": target,
                         "strategy": strategy,
                         "category": category,
-                        "swing_anchor": swing_anchor,
+                        "swing_anchor": swing_anchor, "explicit": True,
                     }
             item.member_overrides = json.dumps(
                 member_overrides, ensure_ascii=False, separators=(",", ":"))
@@ -3910,119 +3461,6 @@ def _rest_orientation_error(obj, skeleton, remap, report):
               "摆到游戏骨的朝向上（点「量对齐 / 跨关节带」逐骨看差多少），再导出。")
 
 
-class GMI_OT_split_weight_from_neighbours(Operator):
-    bl_idname = "gmi.split_weight_from_neighbours"
-    bl_label = "从相邻骨劈权重"
-    bl_description = ("给源模型没有的承重关节（锁骨/脖子/脚尖等）劈出权重：按原版身体在同一位置"
-                      "的权重分布，从旁边那圈骨里分。只动这几根骨，不重绘全身权重；"
-                      "要求先把模型对齐到参考骨架")
-
-    # 只在原版有这根骨权重的地方动手，所以搜索半径按"作者顶点离原版表面多远"算。
-    # 超过这个距离就不是同一块肉，宁可不动（对齐没做好时整批跳过，日志说清楚）。
-    search_radius: bpy.props.FloatProperty(
-        name="搜索半径(m)", default=0.03, min=0.001, max=0.2, options={"HIDDEN"})
-
-    def execute(self, context):
-        scene = context.scene
-        obj = _author_mesh(context)
-        try:
-            _obj, bone_map, _preset = _bone_map_context(context)
-            reference = _profile_weight_reference(context, "body")
-            remap, report = _resolve_source_bone_remap(obj, bone_map, scene)
-        except Exception as exc:
-            self.report({"ERROR"}, _error_text(exc))
-            return {"CANCELLED"}
-        weighted = [name for name, _mass in _weighted_group_mass(obj)]
-        missing = core.missing_critical_bones(weighted, remap, bone_map)
-        if not missing:
-            self.report({"INFO"}, "21 根承重关节都已经有权重，不需要劈")
-            return {"CANCELLED"}
-
-        from mathutils import kdtree
-        vanilla_world = reference.matrix_world
-        vanilla = [
-            {group_name: item.weight
-             for item in vertex.groups
-             for group_name in (reference.vertex_groups[item.group].name,)
-             if item.weight > 0.0}
-            for vertex in reference.data.vertices
-        ]
-        tree = kdtree.KDTree(len(reference.data.vertices))
-        for index, vertex in enumerate(reference.data.vertices):
-            tree.insert(vanilla_world @ vertex.co, index)
-        tree.balance()
-
-        # 作者顶点 → 目标骨权重（按 remap 合并），以及"这个目标骨的权重是从哪些源组来的"
-        source_of = {}
-        for group in obj.vertex_groups:
-            target = remap.get(group.name)
-            if target:
-                source_of.setdefault(target, []).append(group)
-        world = obj.matrix_world
-        distances, moved, touched = [], {}, 0
-        for vertex in obj.data.vertices:
-            _co, nearest, distance = tree.find(world @ vertex.co)
-            distances.append(distance)
-            if nearest is None or distance > self.search_radius:
-                continue
-            reference_weights = vanilla[nearest]
-            # 顶点上现有的源组权重取一次就够：`VertexGroup.weight()` 对不在组里的顶点会
-            # 抛异常并往日志里刷 "Vertex not in group"，逐顶点查等于刷屏。
-            current = {item.group: float(item.weight) for item in vertex.groups}
-            author = {}
-            for group_index, weight in current.items():
-                target = remap.get(obj.vertex_groups[group_index].name)
-                if target and weight > 0.0:
-                    author[target] = author.get(target, 0.0) + weight
-            for bone in missing:
-                if bone not in reference_weights:
-                    continue
-                updated = core.redistribute_family_weight(author, reference_weights, bone)
-                if not updated:
-                    continue
-                touched += 1
-                for target, value in updated.items():
-                    author[target] = value                      # 同顶点多根缺骨时逐次生效
-                    if target == bone:
-                        moved[bone] = moved.get(bone, 0.0) + value
-                    _write_target_weight(obj, vertex.index, target, value,
-                                         source_of, current)
-        distances.sort()
-        median_mm = distances[len(distances) // 2] * 1000.0 if distances else 0.0
-        if not moved:
-            self.report({"ERROR"},
-                        f"一个顶点都没动：作者网格离参考体中位 {median_mm:.0f}mm，"
-                        f"超过搜索半径 {self.search_radius * 1000:.0f}mm 就不是同一块肉了。"
-                        "先把模型对齐到参考骨架（步骤①导入的那副），再劈权重")
-            return {"CANCELLED"}
-        detail = "、".join(f"{bone} {mass:.1f}" for bone, mass in sorted(moved.items()))
-        self.report({"INFO"},
-                    f"已从相邻骨劈出 {len(moved)} 根骨的权重（{touched} 个顶点被改；"
-                    f"劈到的权重总量 {detail}；作者网格离参考体中位 {median_mm:.1f}mm）。"
-                    "只动了这几根骨所在的那一族，别的权重原样")
-        return {"FINISHED"}
-
-
-def _write_target_weight(obj, vertex_index, target, value, source_of, current):
-    """把"目标骨的新权重"写回作者网格的源顶点组：按源组现有比例分摊；缺骨就新建同名组。
-
-    `current` = 这个顶点上 {顶点组下标: 权重}（调用方已经取好，别再逐组去查）。
-    """
-    groups = source_of.get(target)
-    if not groups:
-        group = obj.vertex_groups.get(target) or obj.vertex_groups.new(name=target)
-        source_of[target] = [group]
-        groups = [group]
-    if len(groups) == 1:
-        groups[0].add([vertex_index], value, "REPLACE")
-        return
-    weights = [current.get(group.index, 0.0) for group in groups]
-    total = sum(weights)
-    for group, weight in zip(groups, weights):
-        share = (weight / total) if total > 0.0 else (1.0 / len(groups))
-        group.add([vertex_index], value * share, "REPLACE")
-
-
 # 回退用的原坐标存在对象自定义属性里，**不用形态键**：加了形态键之后网格的显示/求值走的是
 # 形态键而不是 `mesh.vertices`，改完 co 反而"看不见变化"，导出读的又是另一份 —— 那是个陷阱。
 BAKE_SNAPSHOT_KEY = "gmi_pre_bake"
@@ -4297,6 +3735,65 @@ class GMI_OT_clear_bone_map(Operator):
         return {"FINISHED"}
 
 
+def form_recipe(scene):
+    physics = _form_physics_overrides(scene)
+    categories = {n:d["category"] for item in _mapping_rows(scene)
+                  for n,d in _row_member_decisions(item).items() if d["category"] != "auto"}
+    for item in _mapping_rows(scene):
+        for n,d in _row_member_decisions(item).items():
+            if d["strategy"] in ("native_driver", "bake", "reject"):
+                physics[n]=d["strategy"]
+    return dict(schemaVersion=2,bones=_form_bone_map(scene),physics=physics,
+                swingCategories=categories, swingAnchors={k:True for k in _form_swing_anchor_bones(scene)})
+
+
+def apply_recipe(scene, data, compatible=None, targets=None):
+    """Restore members independently. Never broadcast the first child's settings."""
+    bones=data.get("bones",{} if any(k in data for k in ("physics","swingCategories","swingAnchors")) else data)
+    phys,cats,anchors=(data.get(k,{}) for k in ("physics","swingCategories","swingAnchors"))
+    enum=lambda prop:{i.identifier for i in GMI_bone_map_item.bl_rna.properties[prop].enum_items}
+    valid,classes=enum("strategy"),enum("swing_category")
+    wanted=set(bones)|set(phys)|set(cats)|set(anchors)
+    matched=set()
+    for row in _mapping_rows(scene):
+        members=_row_member_decisions(row)
+        overrides=_member_overrides(row)
+        for name,d in members.items():
+            if name not in wanted or (compatible is not None and name not in compatible):
+                continue
+            strategy=phys.get(name, "auto" if name in bones else d["strategy"])
+            target=bones.get(name,"" if name in phys else d["target"])
+            if strategy.startswith("follow:"):
+                target,strategy=strategy[7:],"follow_named"
+            cat=cats.get(name,d["category"])
+            if (strategy not in valid or cat not in classes or
+                (targets is not None and target and target not in targets)):
+                continue
+            overrides[name]=dict(target=target,strategy=strategy,category=cat,
+                                 swing_anchor=bool(anchors.get(name,d["swing_anchor"])),explicit=True)
+            matched.add(name)
+        if members and all(n in overrides for n in members):
+            first=overrides[next(iter(members))]
+            if all(overrides[n]==first for n in members):
+                row.target=first.get("target","")
+                row.strategy=first.get("strategy","auto")
+                row.swing_category=first.get("category","auto")
+                row.swing_anchor=first.get("swing_anchor",False)
+                overrides={}
+        row.member_overrides=json.dumps(overrides,ensure_ascii=False)
+        if row.expanded:
+            for child in scene.gmi_bone_map:
+                if child.is_group_child and child.parent_group_id==row.group_id and child.source in members:
+                    d=_row_member_decisions(row)[child.source]
+                    child.suppress_update=True
+                    try:
+                        child.target,child.strategy=d['target'],d['strategy']
+                        child.swing_category,child.swing_anchor=d['category'],d['swing_anchor']
+                    finally:
+                        child.suppress_update=False
+    return len(matched),len(wanted-matched)
+
+
 class GMI_OT_save_bone_map(Operator):
     bl_idname = "gmi.save_bone_map"
     bl_label = "存为 JSON"
@@ -4307,7 +3804,8 @@ class GMI_OT_save_bone_map(Operator):
         bones = _form_bone_map(scene)
         physics = _form_physics_overrides(scene)
         categories = _form_swing_categories(scene)
-        if not bones and not physics:
+        recipe = form_recipe(scene)
+        if not any(recipe[k] for k in ("bones","physics","swingCategories","swingAnchors")):
             self.report({"ERROR"}, "表单里还没有填写任何目标骨或装饰物理策略")
             return {"CANCELLED"}
         path = bpy.path.abspath(scene.gmi_bone_remap_file) if scene.gmi_bone_remap_file else ""
@@ -4317,11 +3815,8 @@ class GMI_OT_save_bone_map(Operator):
             scene.gmi_bone_remap_file = path
         # 骨映射和装饰物理写同一份文件:两个读取入口各取自己的键。"physics" 必须写出来
         # (哪怕是空的),否则物理读取会 fallback 成整个 dict、把 bones 当策略用。
-        core._write_json(Path(path), {
-            "schemaVersion": 2, "bones": bones, "physics": physics,
-            "swingCategories": categories,
-        })
-        if physics:
+        core._write_json(Path(path), recipe)
+        if physics or categories or recipe["swingAnchors"]:
             scene.gmi_physics_override_file = path
         self.report({"INFO"}, f"已存 {len(bones)} 条骨映射 + {len(physics)} 条装饰物理 + "
                               f"{len(categories)} 条部件类型到 {path}")
@@ -4340,28 +3835,10 @@ class GMI_OT_load_bone_map(Operator):
             self.report({"ERROR"}, "请先在「骨骼映射」里选择 JSON 文件")
             return {"CANCELLED"}
         data = core.load_json(Path(path))
-        bones = data.get("bones", data)
-        physics = data.get("physics", {}) if isinstance(data, dict) else {}
-        categories = data.get("swingCategories", {}) if isinstance(data, dict) else {}
-        enum_ids = lambda prop: {item.identifier for item in
-                                 GMI_bone_map_item.bl_rna.properties[prop].enum_items}
-        valid, valid_categories = enum_ids("strategy"), enum_ids("swing_category")
-        hit = 0
-        for item in _mapping_rows(scene):
-            # 一行 = 一组：组里任一成员命中就算这一行命中（组内决定本来就是同一个）
-            pick = lambda table: next((table[name] for name in row_bones(item)
-                                       if name in table), None)
-            # 部件类型是策略的附属，两者可以同时命中同一行 —— 别用 elif 把它挤掉
-            if pick(categories) in valid_categories:
-                item.swing_category = pick(categories)
-            if pick(bones) is not None:
-                item.target = str(pick(bones))
-                hit += 1
-            elif pick(physics) in valid:
-                item.strategy = pick(physics)
-                hit += 1
-        self.report({"INFO"}, f"读入 {len(bones)} 条骨映射 + {len(physics)} 条装饰物理 + "
-                              f"{len(categories)} 条部件类型，命中表内 {hit} 行")
+        hit,ignored=apply_recipe(scene,data)
+        if data.get("physics") or data.get("swingCategories") or data.get("swingAnchors"):
+            scene.gmi_physics_override_file=path
+        self.report({"INFO"}, f"逐骨恢复 {hit} 条，未匹配 {ignored} 条")
         return {"FINISHED"}
 
 
@@ -4374,18 +3851,11 @@ CLASSES = (
     GMI_OT_toggle_bone_group,
     GMI_OT_reset_bone_member_override,
     GMI_OT_report_rig_alignment,
-    GMI_OT_split_weight_from_neighbours,
     GMI_OT_bake_rest_offset,
     GMI_OT_show_bone_weights,
     GMI_OT_clear_bone_map,
     GMI_OT_save_bone_map,
     GMI_OT_load_bone_map,
-    GMI_OT_extract_profile_from_frame_dump,
-    GMI_OT_build_full_profile,
-    GMI_OT_update_profile_from_frame_dump,
-    GMI_OT_resolve_body_json_library,
-    GMI_OT_import_profile_object,
-    GMI_OT_import_reference,
     GMI_OT_import_weighted_reference,
     GMI_OT_prepare_target,
     GMI_OT_activate_author_object,

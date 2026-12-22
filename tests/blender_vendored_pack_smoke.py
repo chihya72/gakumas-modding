@@ -17,9 +17,11 @@ from pathlib import Path
 
 import bpy
 
-WORKSPACE = Path(r"D:/GIT/gakumas-modding/mod-workspace")
+WORKSPACE = Path(__file__).resolve().parents[2] / "mod-workspace"
 TEMPLATE = WORKSPACE / "libraries" / "templates" / "template_mdl_chr_atbm-cstm-0140_body.bundle"
-RELEASED = WORKSPACE / "mods" / "release" / "chisaki-swimsuit"
+RELEASED = WORKSPACE / "mods" / "release" / "atbm-chisaki-swimsuit"
+if not RELEASED.is_dir():
+    RELEASED = RELEASED.with_name("chisaki-swimsuit")
 
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 assert len(args) == 1, "usage: ... --python tests/blender_vendored_pack_smoke.py -- <addon.zip>"
@@ -39,6 +41,10 @@ installed = Path(gakumas_mi.__file__).resolve().parent
 version = operators.vendored_unitypy()
 assert version, f"装好的插件里没有可用的自带打包器（{installed / 'vendor'}）"
 print(f"  自带 UnityPy {version}（{installed / 'vendor'}）")
+from gakumas_mi import render_fit, patch_unity_bundle as patch
+from PIL import Image
+raw, fmt, levels = patch._texture_chain(Image.new("RGBA",(256,256),(210,64,45,0)),"packedmask")
+assert fmt==patch.TextureFormat.BC7 and levels==9 and len(raw)==87408
 
 
 def digest(path):
@@ -72,6 +78,18 @@ with tempfile.TemporaryDirectory(prefix="gmi-vendored-pack-") as tmp:
     scene.gmi_bundle_python = "definitely-not-a-python"   # 自带打包器时这一栏不该被用到
     operators._run_bundle_patch(scene, RELEASED / "bundle-src", output)
     assert output.is_file() and output.stat().st_size > 1_000_000, output
+
+    import UnityPy
+    import gc
+    def directory_names(path):
+        names = set(UnityPy.load(str(path)).file.files)
+        gc.collect()
+        return names
+    second = output.with_name("variant.bundle")
+    operators._run_bundle_patch(scene, RELEASED / "bundle-src", second)
+    initial, first, variant = map(directory_names, (TEMPLATE, output, second))
+    assert initial and first and variant
+    assert first.isdisjoint(variant) and initial.isdisjoint(first | variant)
 
     ours, shipped = digest(output), digest(RELEASED / "chisaki-swimsuit.bundle")
     assert set(ours) == set(shipped), sorted(set(ours) ^ set(shipped))

@@ -6,8 +6,7 @@ name: Release · Gakumas Mod 制作工具
 #   gakumas-mod-toolkit-<版本>.zip
 #     ├─ 安装说明.txt
 #     ├─ LICENSE / third-party-notices.md
-#     ├─ blender-addon/gakumas_mi-<版本>.zip   ← Blender「从磁盘安装」直接选它
-#     └─ 3dmigoto_gkms/                        ← 抓帧文件和修改版源码补丁说明
+#     └─ blender-addon/gakumas_mi-<版本>.zip
 # 旧的 gakumas-mi-v* 与 3dmigoto-gkms-v* 两条 tag 线到此为止，版本号统一跟插件走。
 
 on:
@@ -73,7 +72,7 @@ jobs:
       - name: 打包 Blender 插件
         run: |
           pip install --quiet numpy pillow
-          python tools/package_blender_addon.py \
+          python tools/package_blender_addon.py --with-unitypy windows311 \
             -o "stage/blender-addon/gakumas_mi-${{ steps.ver.outputs.version }}.zip"
 
       - name: 取官方 3Dmigoto 1.4.9 的匹配版第三方 dll
@@ -93,14 +92,6 @@ jobs:
             fi
           done
 
-      - name: 装配抓帧环境
-        run: |
-          mkdir -p stage/3dmigoto_gkms
-          cp 3dmigoto_gkms/d3d11.dll 3dmigoto_gkms/d3dx.ini 3dmigoto_gkms/键位说明.txt stage/3dmigoto_gkms/
-          cp 3dmigoto_gkms/FLIP-RESIZE-PATCH.md stage/3dmigoto_gkms/
-          cp thirdparty/x64/nvapi64.dll thirdparty/x64/d3dcompiler_47.dll stage/3dmigoto_gkms/
-          cp -r 3dmigoto_gkms/ShaderFixes stage/3dmigoto_gkms/
-
       - name: 装配许可文件
         run: |
           cp LICENSE third-party-notices.md stage/
@@ -111,7 +102,7 @@ jobs:
           Gakumas Mod 制作工具
           ====================
 
-          这个包给 mod 作者用，两样东西都要装：
+          这是给 MOD 作者的工具。只使用成品时请安装 Runtime 和 MOD。
 
           1) Blender 插件
              blender-addon\ 里那个 gakumas_mi-<版本>.zip
@@ -119,23 +110,17 @@ jobs:
              面板在：3D 视图 > 右侧边栏（按 N）> GakumasMI
              目标 Blender 4.2 LTS（4.5 LTS 也测过）
 
-             另外还需要一个你自己装的 Python 3.10+（推荐 3.11/3.12），
-             用来在导出时打包 bundle：pip install UnityPy Pillow
-             不能用 Blender 自带的那个，它没有 UnityPy。
+             Windows x64 版内置 UnityPy 和 Pillow。使用组合底模时需配套 Runtime 1.3.0。
+             在目标页选 libraries 根目录，按角色或名称搜索美铃、海奏摇篮曲。旧库无名称表时可搜 hmsz 或 0167。
+             身体、发型与发饰导出时自动处理描边。物理融合为实验性功能，普通 MOD 保持关闭。
 
-          2) 抓帧环境
-             把 3dmigoto_gkms\ 里的所有文件拷进游戏根目录（gakumas.exe 所在文件夹）
-             用 -force-d3d11 启动游戏，进游戏按 F8 抓一帧
-             结果在游戏目录的 FrameAnalysis-<日期时间>\
+          2) 选择模型后点「从资源库导入目标参照」。导入和打包可离线完成。
 
-             它只抓帧，不加载 mod。d3dx.ini 若已存在，别覆盖你自己的那份。
-
-          做出来的 .bundle + mod.json 放进
+          将 .bundle 和 mod.json（组合底模还需同批次的 .bundle.native.bundle）放进
              <游戏目录>\gakumas-mod\mods\<模组标识>\
           换模由独立项目的 xinput1_3.dll 负责，不在本包内。
 
-          许可证与第三方来源见包根目录 LICENSE、third-party-notices.md，
-          以及 3dmigoto_gkms\FLIP-RESIZE-PATCH.md。重新分发时请一并保留。
+          许可证与第三方来源见包根目录 LICENSE、third-party-notices.md。重新分发时请一并保留。
 
           完整教程见项目 docs/wiki/。
           风险自负：第三方视觉修改工具，不改数值/网络/服务端，不绕过反作弊。
@@ -202,10 +187,8 @@ jobs:
           解开 `gakumas-mod-toolkit-{version}.zip`：
 
           - `blender-addon/gakumas_mi-{version}.zip` —— Blender 插件，「从磁盘安装」选它。
-            另需自装 Python 3.10+ 并 `pip install UnityPy Pillow`（导出时打包 bundle 用，
-            不能用 Blender 自带的那个）；
-          - `3dmigoto_gkms/` —— 抓帧环境，整个拷进游戏根目录，进游戏按 F8 抓帧做配置档。
-            **它只抓帧，不加载 mod。**
+            Windows x64 版含内置打包器。组合底模请配套 Runtime 1.3.0 并一同安装两个 bundle。
+          - 在插件设置 libraries 根目录，按名称选择目标，导入原版网格和骨架。
           - `LICENSE` / `third-party-notices.md` —— 项目与第三方许可；重新分发时一并保留。
 
           换模运行时 `xinput1_3.dll`（内含游戏内 Mod 管理 UI）是独立项目，不在本包内。

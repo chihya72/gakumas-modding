@@ -11,7 +11,7 @@ import struct
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("gmi_core", ROOT / "gakumas_mi" / "core.py")
+spec = importlib.util.spec_from_file_location("gmi_core", ROOT / "tools" / "frame_analysis.py")
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)
 

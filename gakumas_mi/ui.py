@@ -3,7 +3,7 @@ import json
 import bpy
 from bpy.types import Panel
 
-from . import core
+from . import core, library
 
 
 _STATE_ICONS = {"reject": "CANCEL", "undecided": "ERROR"}
@@ -11,7 +11,7 @@ _STATE_ICONS = {"reject": "CANCEL", "undecided": "ERROR"}
 _STAGE_INFO = {
     "TARGET": ("1 · 目标与参照", "告诉插件要替换谁，并把原版参考网格与骨架带进场景。"),
     "MODEL": ("2 · 作者模型", "明确指定成品网格；后续不再依赖碰巧激活的对象。"),
-    "MATERIAL": ("3 · 材质与贴图", "先整理材质槽，再由 t0 派生游戏使用的遮罩、暗面和描边。"),
+    "MATERIAL": ("3 · 材质与贴图", "先整理材质槽和描边数据，再由 t0 派生遮罩和暗面。"),
     "RIG": ("4 · 骨架与物理", "身体骨映射到游戏骨；装饰骨明确选择合并、跟随或自建物理。"),
     "EXPORT": ("5 · 检查与导出", "把所有阻断项集中到一个地方，确认后生成可安装的 bundle。"),
 }
@@ -143,14 +143,11 @@ def _bone_problem(item, scene=None):
 def _stage_problems(scene, context, stage):
     obj = _author_object(scene, context)
     if stage == "TARGET":
-        if scene.gmi_target_source == "PROFILE":
-            return [] if str(scene.gmi_profile_dir or "").strip() else [
-                "没有配置档目录：选择已有 profile 后再导入参照。"]
         problems = []
-        if not str(scene.gmi_capture_dir or "").strip():
-            problems.append("没有抓帧目录：选择 3DMigoto 的 FrameAnalysis 文件夹。")
-        if not str(scene.gmi_body_json_library_dir or "").strip():
-            problems.append("没有网格 JSON 资源库：选择 AssetStudio 批量导出的目录。")
+        if not library.profile_asset(scene):
+            problems.append("请按角色或名称选择目标模型。")
+        if problem := library.mesh_problem(scene):
+            problems.append(problem)
         return problems
     if stage == "MODEL":
         return _model_problems(obj)
@@ -179,32 +176,59 @@ def _stage_problems(scene, context, stage):
             if not scene.gmi_rig_report:
                 problems.append("尚未量对齐和跨关节权重带：处理完队列后运行体检。")
         return problems
-    problems = []
-    if not str(scene.gmi_profile_dir or "").strip():
-        problems.append("缺少目标配置档：回到阶段 1 准备目标参照。")
-    problems.extend(_model_problems(obj))
-    if not str(scene.gmi_base_color_file or "").strip():
-        problems.append("缺少基础色 t0：回到阶段 3 准备贴图。")
-    if not str(scene.gmi_output_dir or "").strip():
-        problems.append("没有输出目录：选择成品 mod 包的写入位置。")
-    if not str(scene.gmi_package_id or "").strip():
-        problems.append("没有模组标识：填写只含字母、数字、点和横线的唯一 ID。")
-    if not str(scene.gmi_bundle_template or "").strip():
-        problems.append("没有模板目录：选择网盘素材包里的 templates 目录。")
-    for item in scene.gmi_bone_map:
+    return [message for _, message, _ in _export_issues(scene, context)]
+
+
+def _export_issues(scene, context):
+    """Return the owning stage and first affected row without parsing translated labels."""
+    from . import operators
+    obj = _author_object(scene, context)
+    if not library.profile_asset(scene):
+        yield "TARGET", "请先选择目标模型", -1
+    for message in _model_problems(obj):
+        yield "MODEL", message, -1
+    if not scene.gmi_base_color_file.strip():
+        yield "MATERIAL", "缺少基础颜色（t0）", -1
+    if not scene.gmi_output_dir.strip():
+        yield "EXPORT", "请选择上方的输出目录", -1
+    if not scene.gmi_package_id.strip():
+        yield "EXPORT", "请填写上方的模组标识", -1
+    if not scene.gmi_bundle_template.strip() and not library.template_for_profile(scene):
+        yield "TARGET", "未找到模板，请选择资源库或手动指定模板", -1
+    groups = {}
+    for index, item in enumerate(scene.gmi_bone_map):
         if getattr(item, "is_group_child", False):
             continue
         problem = _bone_problem(item, scene)
         if problem and not (scene.gmi_allow_undecided and _row_state(item) == "undecided"):
-            problems.append(problem)
-    from . import operators
+            groups.setdefault(problem, []).append(index)
+    for problem, indices in groups.items():
+        prefix = f"{len(indices)} 组 · " if len(indices) > 1 else ""
+        yield "RIG", prefix + problem, indices[0]
     pending_bake = any(
         decision["strategy"] == "bake"
         for item in operators._mapping_rows(scene)
         for decision in operators._row_member_decisions(item).values())
     if pending_bake and obj and not obj.get("gmi_baked_rest_offset"):
-        problems.append("存在“烘焙形变”骨但尚未烘焙：回到阶段 4 执行烘焙。")
-    return problems
+        yield "RIG", "在手动烘焙中执行烘焙静止形变", -1
+
+
+class GMI_OT_fix_issue(bpy.types.Operator):
+    bl_idname = "gmi.fix_issue"
+    bl_label = "前往处理"
+    bl_description = "切换到问题所在阶段，骨骼问题会选中第一组"
+
+    stage: bpy.props.EnumProperty(items=[(k, v[0], "") for k, v in _STAGE_INFO.items()])
+    index: bpy.props.IntProperty(default=-1)
+
+    def execute(self, context):
+        scene = context.scene
+        scene.gmi_workflow_stage = self.stage
+        if self.stage == "RIG" and 0 <= self.index < len(scene.gmi_bone_map):
+            if _row_state(scene.gmi_bone_map[self.index]) != "undecided":
+                scene.gmi_bone_map_only_undecided = False
+            scene.gmi_bone_map_index = self.index
+        return {"FINISHED"}
 
 
 def _draw_stage_header(layout, scene, context, stage):
@@ -230,38 +254,42 @@ def _draw_problems(layout, problems):
 def draw_profile_step(layout, scene):
     is_hair = _is_hair_package(scene)
     target_name = "发型" if is_hair else "身体"
-    column = _group(layout, "目标来源")
-    column.prop(scene, "gmi_target_source", expand=True)
-    if scene.gmi_target_source == "CAPTURE":
-        _note(layout, "第一次替换这个资源时选这里；配置档建好后可以长期复用")
-        column = _group(layout, "抓帧与原版资源")
-        _need(column, scene, "gmi_capture_dir")
-        _need(column, scene, "gmi_body_json_library_dir", text=f"{target_name} JSON 资源库")
-        column.prop(scene, "gmi_body_resource",
-                    text="目标 hair 资源（可选）" if is_hair else "目标 body 资源（可选）")
-        _go(layout, "gmi.prepare_target", "生成配置档并导入目标参照", icon="ARMATURE_DATA")
+    column = _group(layout, "资源库")
+    column.prop(scene, "gmi_resource_root", text="libraries 根目录")
+    row = column.row(align=True)
+    row.operator("gmi.refresh_library", text="重新扫描", icon="FILE_REFRESH")
+    if scene.gmi_resource_root and library.preferences(bpy.context):
+        row.operator("gmi.default_library", text="设为新工程默认")
+    if scene.gmi_resource_root:
+        bodies, hair, templates = library.inventory(scene)
+        _note(column, f"身体 {bodies}   发型 {hair}   模板 {templates}")
+    if (problem := library.mesh_problem(scene)):
+        column.label(text=problem, icon="ERROR")
+    elif not scene.gmi_resource_root and scene.gmi_body_json_library_dir:
+        _note(column, f"{target_name}资源 {len(library.resources(scene))} 项")
+    paths = _section(layout, "GMI_library_paths", "手动指定网格与模板")
+    if paths:
+        paths.prop(scene, "gmi_body_json_library_dir", text=f"{target_name} JSON 目录")
+        paths.prop(scene, "gmi_bundle_template", text="模板目录或文件")
+    column = _group(layout, "选择目标")
+    column.prop(scene, "gmi_character_filter", text="角色筛选")
+    column.operator("gmi.pick_model", text="按角色、名称或编号选择模型", icon="VIEWZOOM")
+    column.prop(scene, "gmi_body_resource", text=f"{target_name}资源")
+    resource = library.profile_asset(scene)
+    if resource:
+        column.label(text=library.caption(scene, resource))
+        if resource not in library.resources(scene):
+            _note(column, "当前网格库中未找到此目标，请核对目录或旧工程参考")
+        elif not library.template_for_profile(scene):
+            column.label(text="导出前请补齐同名模板", icon="ERROR")
     else:
-        column = _group(layout, "已有配置档")
-        _need(column, scene, "gmi_profile_dir")
-        _go(layout, "gmi.prepare_target", "导入目标参照", icon="ARMATURE_DATA")
-    _note(layout, "完成后场景里会出现原版参考网格与骨架；它们用于取色、对齐和导出体检，请保留")
-
-    body = _section(layout, "GMI_extract_advanced", "高级 / 分步 / 排错")
-    if body:
-        body.prop(scene, "gmi_profile_dir")
-        body.prop(scene, "gmi_capture_dir")
-        body.prop(scene, "gmi_body_json_library_dir", text=f"{target_name} JSON 资源库")
-        body.operator("gmi.build_full_profile", text="只生成 / 重新生成完整配置档", icon="AUTO")
-        body.prop(scene, "gmi_extract_output_dir")
-        body.prop(scene, "gmi_extract_draw")
-        body.operator("gmi.extract_profile_from_frame_dump", text="仅生成注入信息（不补权重骨架）", icon="FILE_NEW")
-        body.operator("gmi.resolve_body_json_library", text="仅匹配资源库（查匹配结果）", icon="VIEWZOOM")
-        body.operator("gmi.update_profile_from_frame_dump", text="换新抓帧校验并更新配置档", icon="FILE_REFRESH")
-        body.operator("gmi.import_profile_object", text="导入配置档全部对象（排错）", icon="OUTLINER_OB_ARMATURE")
-        body.operator("gmi.import_reference", text="只导入抓帧参考模型（无权重）", icon="IMPORT")
+        _note(column, "打开列表输入角色名或服装名，选择要替换的原版模型")
+    _go(layout, "gmi.prepare_target", "从资源库导入目标参照", icon="ARMATURE_DATA")
+    _note(layout, "请保留原版参考网格和骨架，用于取色、对齐和导出体检")
 
 
 def draw_model_step(layout, scene, context):
+    from . import studio
     obj = _author_object(scene, context)
 
     column = _group(layout, "要导出的作者网格")
@@ -285,6 +313,7 @@ def draw_model_step(layout, scene, context):
 
     _go(layout, "gmi.activate_author_object", "确认并使用这个作者模型",
         icon="MESH_DATA", enabled=obj is not None)
+    studio.draw(layout, scene, "MODEL", obj)
 
 
 def _draw_material_slots(layout, obj, component, list_id, title, empty_hint):
@@ -310,6 +339,12 @@ def _draw_material_slots(layout, obj, component, list_id, title, empty_hint):
     detail = column.box()
     detail.label(text=material.name)
     detail.prop(material, "gmi_material_class", text="材质类型")
+    if component == "hairprop" and material.gmi_alpha_mode == "OPAQUE":
+        detail.prop(material,"gmi_prop_segment")
+        section = _section(layout,"GMI_prop_section","此段独立贴图（留空沿用发饰图集）")
+        if section:
+            for key in ("baseColor","packedMask","shadeColor"):
+                section.prop(material,"gmi_section_"+key)
     # 发型主体没有透明路线（t0.A 是刘海覆盖率，不是半透明）；发饰可以走自建半透明，
     # 但没有 bdyco 段：原生co 和「co 图集」对它都不存在。
     if component != "hair":
@@ -327,57 +362,39 @@ def _draw_material_slots(layout, obj, component, list_id, title, empty_hint):
 
 
 def _draw_hair_texture_step(layout, scene, context):
-    """发型包的第三步：发型一栏、发饰一栏、生成按钮压在最后。
-
-    发饰以前是个折叠区，而且只有三个贴图路径、没有材质槽 —— 它和发型是同等的两个
-    Renderer，进的是同一个 bundle，折叠起来等于把一半工作藏了。描边只在发型那一栏：
-    发饰不从参考网格拷描边，按材质槽的材质类型写常量（`_hairprop_export_colors`）。
-    """
+    """已选择发饰时并排提供两份材质槽和各自的必填图。"""
     obj = _author_object(scene, context)
     prop_obj = getattr(scene, "gmi_hairprop_object", None)
     has_slots = bool(obj and obj.type == "MESH" and obj.material_slots)
 
-    box = layout.box()
-    box.label(text="发型 Geo_Hair", icon="OUTLINER_OB_MESH")
-    column = _group(box, "游戏贴图（正方形）")
-    _need(column, scene, "gmi_base_color_file", text="基础色 t0")
-    column.prop(scene, "gmi_hair_use_base_alpha")
-    column.prop(scene, "gmi_packed_mask_file", text="混合遮罩 t1")
-    column.prop(scene, "gmi_shade_color_file", text="暗面材质 t4")
-    column.prop(scene, "gmi_neutral_material")
-    _note(box, "t0 必填；t1 / t4 留空时，最下面的主按钮会按材质类型生成")
-    _draw_material_slots(box, obj, "hair", "GMI_materials", "材质槽",
+    _need(layout, scene, "gmi_base_color_file", text="发型基础颜色（t0）")
+    _draw_material_slots(layout, obj, "hair", "GMI_materials", "发型材质槽",
                          "作者模型没有有效材质槽：回到阶段 2 分好材质")
-    column = _group(box, "描边")
-    column.prop(scene, "gmi_hair_outline_tier")
-    column.prop(scene, "gmi_outline_width_mode")
-    _note(box, "发型描边使用常量档；进游戏偏亮就换更暗一档")
-
-    box = layout.box()
-    box.label(text="发饰 Geo_HairProp", icon="OUTLINER_OB_MESH")
-    column = _group(box, "游戏贴图（正方形）")
-    # 没选发饰时不标红：不替换发饰是完全正常的选择（原版 Geo_HairProp 保留）。
-    if prop_obj is None:
-        column.prop(scene, "gmi_hairprop_base_color_file", text="基础色 t0")
-    else:
-        _need(column, scene, "gmi_hairprop_base_color_file", text="基础色 t0")
-    column.prop(scene, "gmi_hairprop_packed_mask_file", text="混合遮罩 t1")
-    column.prop(scene, "gmi_hairprop_shade_color_file", text="暗面材质 t4/sdw")
-    _note(box, "发饰用自己的 UV，不能借发型图集")
-    if prop_obj is None:
-        _note(box, "阶段 2 没选「配套发饰」——发饰保持原版，这一栏留空即可")
-    else:
-        _draw_material_slots(box, prop_obj, "hairprop", "GMI_hairprop_materials", "材质槽",
+    if prop_obj is not None:
+        _need(layout, scene, "gmi_hairprop_base_color_file", text="发饰基础颜色（t0）")
+        _draw_material_slots(layout, prop_obj, "hairprop", "GMI_hairprop_materials", "发饰材质槽",
                              "发饰模型没有有效材质槽：回到阶段 2 分好材质")
-        _note(box, "发饰描边按材质类型写常量：金属发夹标金属，布花缎带按布料")
-
-    column = _group(layout, "生成选项")
-    column.prop(scene, "gmi_form_shading")
-    if scene.gmi_form_shading:
-        column.prop(scene, "gmi_form_strength")
+        _note(layout, "发饰使用独立图集，自动匹配发饰参照")
+    else:
+        _note(layout, "沿用原发饰。需要替换时在阶段 2 选择配套发饰")
+    _note(layout, "发型与发饰描边在导出时自动处理，保留原版着色数据")
+    _note(layout, "遮罩和阴影可按材质生成，也可在下方手动指定")
     _go(layout, "gmi.bake_material_maps", "生成游戏材质贴图", icon="NODE_MATERIAL",
         enabled=bool(str(scene.gmi_base_color_file or "").strip()) and has_slots)
-    _note(layout, "一次生成发型和发饰两份；发饰没填 t0 就只生成发型")
+
+    column = _section(layout, "GMI_hair_highlight", "发丝高光与透明度" +
+                      (" · 已指定高光" if scene.gmi_hhl else ""))
+    if column:
+        column.prop(scene, "gmi_hair_use_base_alpha", text="保留发丝透明信息（t0.A）")
+        column.prop(scene, "gmi_hhl")
+        if scene.gmi_hhl:
+            column.prop(scene, "gmi_t1_a_file", text="高光显示范围（t1.A）")
+    _manual_maps(layout, scene)
+    if prop_obj:
+        column = _section(layout, "GMI_prop_maps", "手动指定发饰贴图")
+        if column:
+            column.prop(scene, "gmi_hairprop_packed_mask_file", text="材质遮罩（t1）")
+            column.prop(scene, "gmi_hairprop_shade_color_file", text="阴影颜色（t4）")
 
     body = _section(layout, "GMI_step3_preview", "在 Blender 里预览游戏材质")
     if body:
@@ -392,60 +409,57 @@ def _draw_hair_texture_step(layout, scene, context):
         _note(body, "填四张=整图合成；只填部分=生成后覆盖对应通道。只作用于发型")
 
 
+def _manual_maps(layout, scene):
+    column = _section(layout, "GMI_manual_maps", "手动贴图与生成选项")
+    if column:
+        column.prop(scene, "gmi_packed_mask_file", text="材质遮罩（t1）")
+        column.prop(scene, "gmi_shade_color_file", text="阴影颜色（t4）")
+        column.prop(scene, "gmi_neutral_material")
+        if not _is_hair_package(scene):
+            column.prop(scene, "gmi_skin_calibrate")
+        column.prop(scene, "gmi_form_shading")
+        if scene.gmi_form_shading:
+            column.prop(scene, "gmi_form_strength")
+
+
 def draw_texture_step(layout, scene, context):
+    from . import studio
     if _is_hair_package(scene):
         _draw_hair_texture_step(layout, scene, context)
-        return
-    _draw_body_texture_step(layout, scene, context)
+    else:
+        _draw_body_texture_step(layout, scene, context)
+    studio.draw(layout, scene, "MATERIAL", _author_object(scene, context))
 
 
 def _draw_body_texture_step(layout, scene, context):
+    from . import operators
     obj = _author_object(scene, context)
     has_slots = bool(obj and obj.type == "MESH" and obj.material_slots)
     needs_co = has_slots and any(
         slot.material and getattr(slot.material, "gmi_alpha_mode", "") == "NATIVE_CO"
         for slot in obj.material_slots)
 
-    column = _group(layout, "游戏贴图（正方形）")
-    _need(column, scene, "gmi_base_color_file", text="基础色 t0")
-    column.prop(scene, "gmi_packed_mask_file", text="混合遮罩 t1")
-    column.prop(scene, "gmi_shade_color_file", text="暗面材质 t4")
-    column.prop(scene, "gmi_neutral_material")
-    _note(layout, "t0 必填；t1 / t4 留空时，主按钮会根据下面选定的材质类型生成")
-
+    _need(layout, scene, "gmi_base_color_file", text="基础颜色（t0）")
+    _note(layout, "遮罩和阴影可按材质生成，也可在下方手动指定")
     _draw_material_slots(layout, obj, "body", "GMI_materials", "材质槽",
                          "作者模型没有有效材质槽：回到阶段 2 分好材质")
-    if has_slots:
-        _note(layout, "一次只编辑选中的材质；金属件务必标为金属，透明方式只在确实需要时改变")
-
     if needs_co:
-        column = _group(layout, "原生 co 贴图")
-        _need(column, scene, "gmi_opacity_texture_file")
-        column.prop(scene, "gmi_opacity_packed_mask_file")
-        column.prop(scene, "gmi_opacity_shade_color_file")
-        _note(layout, "上面至少一个材质槽选择了“原生co”，它必须使用独立的 t0")
-
-    column = _group(layout, "生成选项")
-    column.prop(scene, "gmi_skin_calibrate")
-    column.prop(scene, "gmi_form_shading")
-    if scene.gmi_form_shading:
-        column.prop(scene, "gmi_form_strength")
+        _need(layout, scene, "gmi_opacity_texture_file", text="原生 co 独立基础颜色")
+    column = _group(layout, "身体描边")
+    if obj:
+        _note(column, "沿用网格逐点 COLOR 和原版切线" if operators.has_native_body_streams(obj)
+              else "导出时自动生成描边颜色、宽度和方向")
     _go(layout, "gmi.bake_material_maps", "生成游戏材质贴图", icon="NODE_MATERIAL",
         enabled=bool(str(scene.gmi_base_color_file or "").strip()) and has_slots)
+    _manual_maps(layout, scene)
 
-    column = _group(layout, "描边")
-    column.prop(scene, "gmi_vertex_color_mode")
-    if scene.gmi_vertex_color_mode == "BASECOLOR":
-        _note(layout, "“取自基础色”会在导出时从本页 t0 采样")
-    column.prop(scene, "gmi_outline_width_mode")
-
-    if not needs_co:
-        body = _section(layout, "GMI_step3_co", "原生 co 贴图")
-        if body:
+    body = _section(layout, "GMI_step3_co", "原生 co 贴图")
+    if body:
+        if not needs_co:
             body.prop(scene, "gmi_opacity_texture_file")
-            body.prop(scene, "gmi_opacity_packed_mask_file")
-            body.prop(scene, "gmi_opacity_shade_color_file")
-            _note(body, "只有材质槽设成「原生co」时才需要")
+        body.prop(scene, "gmi_opacity_packed_mask_file")
+        body.prop(scene, "gmi_opacity_shade_color_file")
+        _note(body, "只有材质槽设成「原生co」时才需要")
 
     body = _section(layout, "GMI_step3_preview", "在 Blender 里预览游戏材质")
     if body:
@@ -469,6 +483,7 @@ def _draw_body_texture_step(layout, scene, context):
 def draw_rig_step(layout, scene, context):
     from . import operators
     obj = _author_object(scene, context)
+    from . import studio
     undecided = [item for item in scene.gmi_bone_map
                  if not getattr(item, "is_group_child", False)
                  and _row_state(item) == "undecided"]
@@ -569,11 +584,9 @@ def draw_rig_step(layout, scene, context):
         _go(layout, "gmi.report_rig_alignment", "量对齐与跨关节权重带", icon="DRIVER_DISTANCE")
         draw_rig_report(layout, scene, context, show_action=False)
 
-    body = _section(layout, "GMI_rig_repairs", "修复工具（会改模型）")
+    studio.draw(layout, scene, "RIG", obj)
+    body = _section(layout, "GMI_rig_repairs", "手动烘焙静止形变")
     if body:
-        body.operator("gmi.split_weight_from_neighbours", text="从相邻骨劈权重",
-                      icon="MOD_VERTEX_WEIGHT")
-        _note(body, "只在源模型缺少锁骨、脖子、脚尖等承重关节时使用")
         row = body.row(align=True)
         row.operator("gmi.bake_rest_offset", text="烘焙静止形变", icon="RENDER_STILL")
         revert = row.operator("gmi.bake_rest_offset", text="回退烘焙", icon="LOOP_BACK")
@@ -594,7 +607,9 @@ def draw_rig_step(layout, scene, context):
 def draw_export_step(layout, scene, context):
     obj = _author_object(scene, context)
     has_bundle_weights = bool(obj and obj.vertex_groups)
-    problems = _stage_problems(scene, context, "EXPORT")
+    if obj and obj.get("gmi_native_profiles"):
+        layout.operator("gmi.studio",text="检查摇物约束、碰撞与权重",icon="VIEWZOOM").action="REVIEW"
+    problems = list(_export_issues(scene, context))
 
     column = _group(layout, "模组信息")
     _need(column, scene, "gmi_package_id")
@@ -603,7 +618,23 @@ def draw_export_step(layout, scene, context):
 
     column = _group(layout, "成品位置与模板")
     _need(column, scene, "gmi_output_dir")
-    _need(column, scene, "gmi_bundle_template", text="模板目录")
+    template = library.template_for_profile(scene)
+    if template and template.name == f"template_{library.profile_asset(scene)}.bundle":
+        _note(column, f"模板已匹配 · {template.stem.removeprefix('template_mdl_chr_')}")
+    elif template:
+        _note(column, f"手动模板 · {template.name}")
+    elif target := library.profile_asset(scene):
+        if not target.endswith("_" + scene.gmi_component_id):
+            column.label(text="资源类型与制作目标不同，请核对阶段 1", icon="ERROR")
+            column.operator("gmi.fix_issue", text="前往 1 · 目标与参照").stage = "TARGET"
+        elif scene.gmi_bundle_template:
+            column.label(text="目录中找不到目标模板，请核对路径", icon="ERROR")
+            column.operator("gmi.fix_issue", text="前往 1 · 资源库").stage = "TARGET"
+    if not template or not scene.gmi_resource_root or (scene.gmi_bundle_template and
+                                                       library.path(scene.gmi_bundle_template).is_file()):
+        column.prop(scene, "gmi_bundle_template", text="模板目录或文件")
+    else:
+        _note(column, "如需更换模板，请在阶段 1 手动指定")
     if _is_hair_package(scene):
         column.prop(scene, "gmi_hairprop_object")
     from . import operators
@@ -615,9 +646,16 @@ def draw_export_step(layout, scene, context):
 
     column = _group(layout, "导出前检查")
     if problems:
-        _draw_problems(column, problems)
+        by_stage = {}
+        for stage, message, index in problems:
+            by_stage.setdefault((stage, index), []).append(message)
+        for (stage, index), messages in by_stage.items():
+            _draw_problems(column, messages)
+            if stage != "EXPORT":
+                op = column.operator("gmi.fix_issue", text="前往 " + _STAGE_INFO[stage][0], icon="FORWARD")
+                op.stage, op.index = stage, index
     else:
-        _note(column, "界面未发现明显阻断；点击导出后仍会运行完整的骨架、权重和模板闸门")
+        _note(column, "导出时将继续检查骨架、权重和模板")
 
     row = layout.row()
     row.scale_y = 2.0
@@ -834,6 +872,7 @@ class GMI_UL_bone_map(bpy.types.UIList):
 
 
 CLASSES = (
+    GMI_OT_fix_issue,
     GMI_UL_bone_map,
     GMI_PT_main,
 )

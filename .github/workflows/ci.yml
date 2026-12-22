@@ -1,7 +1,7 @@
 name: CI
 
 # 纯 Python 回归 + Blender 4.2/4.5 安装、UI、材质和导出闭环。
-# 参考骨架逐骨真值与劈权重真值需要 gitignored 的原版 Reference；开发机有资源时完整运行，
+# 参考骨架逐骨真值需要 gitignored 的原版 Reference；开发机有资源时完整运行，
 # GitHub runner 会明确打印 SKIP，不把官方模型塞进公开仓库。
 
 on:
@@ -78,5 +78,5 @@ jobs:
           "$BLENDER" --background --factory-startup --python-exit-code 1 --python tests/blender_smoke.py
           "$BLENDER" --background --factory-startup --python-exit-code 1 --python tests/blender_reference_rig_smoke.py
           "$BLENDER" --background --factory-startup --python-exit-code 1 --python tests/blender_topology_fallback_smoke.py
-          "$BLENDER" --background --factory-startup --python-exit-code 1 --python tests/blender_weight_split_smoke.py
+          "$BLENDER" --background --factory-startup --python-exit-code 1 --python tests/blender_external_pose_smoke.py
           "$BLENDER" --background --factory-startup --python-exit-code 1 --python tests/blender_bake_rest_offset_smoke.py

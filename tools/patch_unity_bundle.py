@@ -8,6 +8,7 @@ import json
 import re
 import struct
 from pathlib import Path
+from uuid import uuid4
 
 from PIL import Image
 import UnityPy
@@ -30,6 +31,7 @@ _PROP_CANON = {
     "_basemap": "basecolor", "basecolor": "basecolor",
     "_defmap": "packedmask", "packedmask": "packedmask",
     "_shademap": "shadecolor", "shadecolor": "shadecolor",
+    "_highlightmap": "highlight",
 }
 
 
@@ -119,6 +121,7 @@ def _pack_vertex_data(template_channels: list[dict], geo: dict) -> bytes:
         2: _values(geo, "m_Tangents", 4, count),
         3: _color(_values(geo, "m_Colors", 4, count)),
         4: _values(geo, "m_UV0", 2, count),
+        5: _values(geo, "m_UV1", 2, count) if geo.get("m_UV1") else [0.] * (2*count),
         12: [value for skin in geo.get("m_Skin", []) for value in skin["weight"]],
         13: [value for skin in geo.get("m_Skin", []) for value in skin["boneIndex"]],
     }
@@ -185,6 +188,12 @@ def _patch_mesh(mesh_object, geo: dict, allow_bindpose_growth=False):
     tree = mesh_object.read_typetree()
     vertices = _values(geo, "m_Vertices", 3, int(geo["m_VertexCount"]))
     tree["m_VertexData"]["m_VertexCount"] = int(geo["m_VertexCount"])
+    channels = tree["m_VertexData"]["m_Channels"]
+    if geo.get("m_UV1") and not channels[5]["dimension"]:
+        stream = channels[4]["stream"]
+        end = max(c["offset"]+FORMAT_SIZE[c["format"]]*c["dimension"]
+                  for c in channels if c["dimension"] and c["stream"]==stream)
+        channels[5].update(stream=stream,offset=end,dimension=2,format=0)
     tree["m_VertexData"]["m_DataSize"] = _pack_vertex_data(tree["m_VertexData"]["m_Channels"], geo)
 
     index_format = int(tree.get("m_IndexFormat", 1))
@@ -243,6 +252,23 @@ def _patch_mesh(mesh_object, geo: dict, allow_bindpose_growth=False):
             } for _ in range(len(bindposes) - len(bone_aabbs)))
         if len(bone_aabbs) != len(bindposes):
             raise ValueError("bone AABB count changed; use a matching body template")
+        # Skinning and culling consume per-bone local boxes, including grafted bones.
+        import numpy as np
+        matrices = np.array([[[pose[f'e{i}{j}'] for j in range(4)] for i in range(3)]
+                             for pose in bindposes])
+        positions = np.asarray(vertices).reshape(-1,3)
+        ids = np.array([v["boneIndex"] for v in geo["m_Skin"]])
+        valid = np.array([v["weight"] for v in geo["m_Skin"]]) > 0
+        bones = ids[valid]
+        points = positions[np.nonzero(valid)[0]]
+        local = np.einsum("ijk,ik->ij",matrices[bones,:,:3],points)+matrices[bones,:,3]
+        lo = np.full((len(bindposes),3),np.inf)
+        hi = -lo
+        np.minimum.at(lo,bones,local)
+        np.maximum.at(hi,bones,local)
+        for i in np.unique(bones):
+            bone_aabbs[i] = {"m_Min":dict(zip("xyz",(lo[i]-1e-5).tolist())),
+                             "m_Max":dict(zip("xyz",(hi[i]+1e-5).tolist()))}
         tree["m_BonesAABB"] = bone_aabbs
     mesh_object.save_typetree(tree)
 
@@ -457,6 +483,104 @@ def _asset_map(entries, old_manifest, new_manifest, geo: Path, replacement: dict
     return mapping
 
 
+def _encode_texture(image: Image.Image, template_format: int):
+    target = TextureFormat(template_format)
+    # Unity can strip the alpha channel from an opaque template placeholder.
+    # The final image may carry transparency or mask data in that channel.
+    if target == TextureFormat.RGB24 and image.getchannel("A").getextrema()[0] < 255:
+        target = TextureFormat.RGBA32
+    return Texture2DConverter.image_to_texture2d(image, target)
+
+
+def _texture_chain(image, semantic, *, body_atlas=False, opacity=False):
+    """Windows BC7 in Unity bottom-up order. Keep packed masks in linear space."""
+    import numpy as np
+    srgb = semantic != "packedmask"
+    compressed = min(image.size)>=256 and not any(d%4 for d in image.size)
+    if compressed:
+        try:
+            import etcpak
+            params = etcpak.BC7CompressBlockParams()
+            if not srgb:
+                params.init_linear_weights()
+        except (ImportError, AttributeError):
+            compressed = False
+    levels = []
+    # Independent alpha is important for DefMap and ShadeMap. Pillow RGBA resize
+    # premultiplies and erases the RGB of zero-alpha control pixels.
+    x = np.arange(256)/255.
+    linear = np.where(x<=.04045,x/12.92,((x+.055)/1.055)**2.4).astype("f4")
+    while True:
+        w,h = image.size
+        if compressed:
+            # BC7 stores at least one 4x4 block, even for the final 1x1 mip.
+            chunks = []
+            for y in range(0,h,256):
+                raw = np.asarray(image.crop((0,max(0,h-y-256),w,h-y)))[::-1]
+                if (w|len(raw))&3:
+                    raw = np.pad(raw,((0,(-len(raw))%4),(0,(-w)%4),(0,0)),mode="edge")
+                chunks.append(etcpak.compress_bc7(raw.tobytes(),raw.shape[1],raw.shape[0],params))
+                del raw
+            level = b"".join(chunks)
+            del chunks
+            if len(level)!=((w+3)//4)*((h+3)//4)*16:
+                raise ValueError("Invalid BC7 mip size")
+        else:
+            level = image.transpose(Image.FLIP_TOP_BOTTOM).tobytes()
+        levels.append(level)
+        # Do not average a packed skin/cloth atlas all the way to one pixel.
+        # Keep the same LOD policy for all three maps of each body material.
+        if w==h==1 or (body_atlas and len(levels)>=2 and min(w,h)<512):
+            break
+        size = (max(1,w//2),max(1,h//2))
+        parts = []
+        for i in range(4):
+            channel = image.getchannel(i)
+            if srgb and i<3:
+                # Work in strips on large textures to limit peak memory.
+                target = Image.new("L",size)
+                rows = 128 if h%2==0 else size[1]
+                for y in range(0,size[1],rows):
+                    end = min(y+rows,size[1])
+                    strip = channel.crop((0,y*h//size[1],w,end*h//size[1]))
+                    rgb = linear[np.asarray(strip)]
+                    def down(values):
+                        return np.asarray(Image.fromarray(values).resize((size[0],end-y),Image.BOX))
+                    f = down(rgb)
+                    if opacity and semantic == "basecolor":
+                        # Only alpha-tested/blended color uses coverage. Preserve
+                        # hidden RGB when an entire texel is outside the island.
+                        alpha = np.asarray(image.crop((0,y*h//size[1],w,end*h//size[1])).getchannel(3),
+                                           dtype="f4")/255.
+                        den = down(alpha)
+                        f = np.divide(down(rgb*alpha),den,out=f.copy(),where=den>0)
+                    code = np.where(f<=.0031308,12.92*f,1.055*f**(1/2.4)-.055)
+                    target.paste(Image.fromarray(np.rint(code.clip(0,1)*255).astype('u1')),(0,y))
+                parts.append(target)
+            else:
+                parts.append(channel.resize(size,Image.BOX))
+        image = Image.merge("RGBA",parts)
+    return b"".join(levels), TextureFormat.BC7 if compressed else TextureFormat.RGBA32, len(levels)
+
+
+def _assign_export_cab(bundle, serialized_file):
+    """Give each standalone template export its own UnityFS directory entry.
+
+    Unity still sees the internal file of a disabled but resident bundle. Neither
+    the disk filename nor m_AssetBundleName changes that identity. UnityPy writes
+    the directory from files.keys(), not SerializedFile.name alone.
+    """
+    old = serialized_file.name
+    if len(bundle.files) != 1 or bundle.files.get(old) is not serialized_file:
+        # Streamed resources can reference archive:/<old>/<old>.resS. Renaming
+        # just one entry would leave those references pointing at the template.
+        raise ValueError("需要单文件 UnityFS 模板，多文件包不能单独重命名 CAB")
+    new = "CAB-" + uuid4().hex
+    bundle.files[new] = bundle.files.pop(old)
+    serialized_file.name = new
+    return new
+
+
 def patch_bundle(template: Path, mod_root: Path, output: Path) -> None:
     manifest_path = mod_root / "mod.json"
     manifest = _json(manifest_path)
@@ -516,6 +640,28 @@ def patch_bundle(template: Path, mod_root: Path, output: Path) -> None:
     old_rep = _replacement(old_manifest) if old_manifest else {}
     old_by_key = {_tex_key(item): item
                   for item in old_rep.get("textures", [])}
+    # Old templates have no HHL. Only reuse a genuinely unreferenced sRGB texture.
+    highlight = ("Geo_Hair", 0, "highlight")
+    unique = {}
+    for item in texture_items:
+        path = _asset(item["asset"])
+        if path not in unique:
+            unique[path] = item
+        else:
+            unused = old_by_key.get(_tex_key(item))
+            if unused:
+                mapping.pop(_asset(unused["asset"]), None)
+    texture_items = list(unique.values())
+    requested = {_tex_key(item) for item in texture_items}
+    if highlight in requested and highlight not in old_by_key:
+        spare = next((old for k,old in old_by_key.items()
+                      if k not in requested and k[2] in {"basecolor","shadecolor"}), None)
+        if not spare:
+            raise ValueError("模板的贴图槽已满，请使用含 t6 的新版发型模板")
+        old_by_key[highlight] = spare
+        mapping[_asset(spare["asset"])] = _asset(next(
+            item["asset"] for item in texture_items if _tex_key(item) == highlight))
+    touched = set()
     for item in texture_items:
         key = _tex_key(item)
         old_item = old_by_key.get(key)
@@ -523,26 +669,53 @@ def patch_bundle(template: Path, mod_root: Path, output: Path) -> None:
         texture_object = old_textures.get(old_path) if old_path else None
         if texture_object is None:
             raise ValueError(f"template texture not found for {key}")
+        touched.add(texture_object.path_id)
         image_path = mod_root / Path(item["asset"]).name
         with Image.open(image_path) as image:
             image = image.convert("RGBA")
             texture = texture_object.read_typetree()
-            target_format = TextureFormat(int(texture["m_TextureFormat"]))
-            image_data, output_format = Texture2DConverter.image_to_texture2d(image, target_format)
+            if manifest.get("renderProfile") == "native":
+                image_data, output_format, count = _texture_chain(
+                    image,key[2],body_atlas=key[0]=='Geo_Body' or replacement.get('part')=='body',
+                    opacity=any(layer.get('asset')==item["asset"] and
+                                (layer.get("props") or {}).get("_AlphaFromTexture",layer.get("alphaFromTexture",0))>0
+                                for layer in replacement.get('transparentMaterials') or []))
+                texture["m_ColorSpace"] = int(key[2] != "packedmask")
+                texture["m_TextureSettings"]["m_FilterMode"] = 2
+            else:
+                image_data, output_format = _encode_texture(image, int(texture["m_TextureFormat"]))
+                count = 1
             texture["m_Name"] = image_path.stem
             texture["m_Width"], texture["m_Height"] = image.size
             texture["m_CompleteImageSize"] = len(image_data)
             texture["m_TextureFormat"] = int(output_format.value)
-            texture["m_MipCount"] = 1
+            texture["m_MipCount"] = count
             texture["image data"] = image_data
             texture["m_StreamData"] = {"offset": 0, "size": 0, "path": ""}
             texture_object.save_typetree(texture)
 
+    # Older templates retain textures in placeholder slots. Keep those objects and
+    # all references intact, but give their RGBA32 data the same mip policy.
+    if manifest.get("renderProfile") == "native":
+        for obj in env.objects:
+            if obj.type.name!="Texture2D" or obj.path_id in touched:
+                continue
+            t = obj.read_typetree()
+            w,h = t["m_Width"],t["m_Height"]
+            if t["m_TextureFormat"]!=4 or t["m_MipCount"]!=1 or len(t["image data"])!=w*h*4:
+                continue
+            img = Image.frombytes("RGBA",(w,h),bytes(t["image data"])).transpose(Image.FLIP_TOP_BOTTOM)
+            raw,fmt,count = _texture_chain(img,"basecolor" if t["m_ColorSpace"] else "packedmask")
+            t.update({"image data":raw,"m_MipCount":count,"m_TextureFormat":int(fmt.value),
+                      "m_CompleteImageSize":len(raw)})
+            t["m_TextureSettings"]["m_FilterMode"]=2
+            obj.save_typetree(t)
     bundle_tree["m_Container"] = [
         (mapping.get(path, path), value) for path, value in bundle_tree["m_Container"]
     ]
     bundle_tree["m_AssetBundleName"] = replacement.get("bundle", bundle_tree.get("m_AssetBundleName", ""))
     bundle_object.save_typetree(bundle_tree)
+    _assign_export_cab(env.file, bundle_object.assets_file)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(env.file.save("original"))
 

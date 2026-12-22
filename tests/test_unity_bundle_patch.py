@@ -1,9 +1,36 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.patch_unity_bundle import _pack_vertex_data, _resolve_hash_bone_names
+from PIL import Image
+from tools.patch_unity_bundle import TextureFormat, _assign_export_cab, _encode_texture, _pack_vertex_data, _resolve_hash_bone_names
+
+
+def test_same_template_exports_have_independent_directory_entries():
+    old = "CAB-" + "0" * 32
+    names = set()
+    for _ in range(2):
+        file = SimpleNamespace(name=old)
+        bundle = SimpleNamespace(files={old: file})
+        name = _assign_export_cab(bundle, file)
+        assert bundle.files == {name: file} and file.name == name
+        assert name != old and name.startswith("CAB-") and len(name) == 36
+        names.add(name)
+    assert len(names) == 2
+
+
+def test_rgb_placeholder_preserves_replacement_alpha():
+    image = Image.new("RGBA", (3, 1), (12, 34, 56, 255))
+    data, fmt = _encode_texture(image, TextureFormat.RGB24)
+    assert fmt == TextureFormat.RGB24
+    assert data == image.convert("RGB").tobytes()
+    image.putpixel((0, 0), (11, 22, 33, 128))
+    image.putpixel((1, 0), (44, 55, 66, 0))
+    data, fmt = _encode_texture(image, TextureFormat.RGB24)
+    assert fmt == TextureFormat.RGBA32
+    assert data == image.tobytes()
 
 
 def test_hash_bone_name_resolution():
@@ -60,6 +87,7 @@ def test_template_stream_pack():
 
 
 if __name__ == "__main__":
+    test_same_template_exports_have_independent_directory_entries()
     test_template_stream_pack()
     test_hash_bone_name_resolution()
     print("unity bundle patch contract OK")

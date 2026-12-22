@@ -10,6 +10,51 @@ verify = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(verify)
 
 
+def test_missing_and_empty_native_companion(tmp_path):
+    import pytest
+    pytest.importorskip("UnityPy")
+    path = tmp_path / "学マス美铃.bundle"
+    with pytest.raises(ValueError, match="缺少组合底模"):
+        verify._check_native_base(path, {}, {})
+    Path(str(path) + ".native.bundle").touch()
+    with pytest.raises(ValueError, match="文件为空"):
+        verify._check_native_base(path, {}, {})
+
+
+def test_target_collision_requires_declared_and_present_destination():
+    source = dict(bones={"Skirt_S":"GmsKeep"},targetNameCollisions=["Skirt_S"])
+    sidecar = dict(bones=[dict(name="Skirt_S"),dict(name="GmsKeep")],
+                   sourceRigRemap=source,
+                   newBones=[dict(name="GmsKeep",parentName="Hips",swing={})])
+    def check():
+        report = dict(errors=[],warnings=[])
+        verify._check_ownership(report,sidecar)
+        return report["boneOwnership"]["sourceBoneLeaks"]
+    assert check()==[]
+    source["targetNameCollisions"]=[]
+    assert check()==["Skirt_S"]
+    source["targetNameCollisions"]=["Skirt_S"]
+    sidecar["bones"].pop()
+    assert check()==["Skirt_S"]
+    sidecar["bones"].append(dict(name="GmsKeep"))
+    sidecar["newBones"]=[]
+    assert check()==["Skirt_S"]
+
+
+def test_actor_transparent_queue_and_baked_override():
+    items=[dict(materialSlot=i,renderQueue=q,props=p) for i,(q,p) in enumerate([
+        (2500,{'_ProxyEnable':1}),(3000,{'_ForwardEnable':1}),
+        (2400,{'_GmiBakedAfterDof':1,'_ForwardEnable':1}),
+        (2501,{'_ActorTransparentEnable':1}),(2500,{'_ActorTransparentEnable':0})])]
+    report={'warnings':[]}
+    paths=verify.transparent_routes({'replacements':[dict(transparentMaterials=items)]},report)
+    assert [p['candidates']for p in paths]==[
+        ['VLActorTransparentZPrePass','VLActorTransparent'],['UniversalForwardOnly'],
+        ['GmiBakedAfterDof'],[],['VLActorTransparentZPrePass']]
+    assert paths[2]['queue']==3000 and len(report['warnings'])==3
+    assert paths[4]['requiresActorPass'] and not paths[1]['requiresActorPass']
+
+
 def test_verify_ab_package_passes_minimal_contract(tmp_path):
     # 19 根 Avatar 必备骨（HumanBodyBones 0–18，读自 IsValidHumanDescription）——
     # 少一根 Avatar 就无效、动画一帧都不播，所以"最小合格包"必须包含它们。
