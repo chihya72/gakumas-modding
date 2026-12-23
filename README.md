@@ -42,7 +42,7 @@ blender-addon\
 3D 视图 → 右侧边栏（N）→ GakumasMI
 ```
 
-支持 Blender 4.2 LTS 和 4.5 LTS。Windows x64 完整插件内置打包器。RC4 本地测试包另外包含 Runtime，资源库另备。参见 [安装](docs/wiki/1-安装与资源.md)、[资源库](docs/wiki/2-插件负责什么.md) 和 [按名称查找模型](docs/wiki/14-抓帧与模型查找.md)。
+支持 Blender 4.2 LTS 和 4.5 LTS。Windows x64 完整插件内置打包器，资源库另备。当前手册对应制作插件 RC4 和 Runtime RC5 候选版。参见 [安装与切换 MOD](docs/wiki/1-安装与资源.md)、[资源库](docs/wiki/2-插件负责什么.md) 和 [按名称查找模型](docs/wiki/14-抓帧与模型查找.md)。
 
 身体、[发型与发饰](docs/wiki/9-发型与发饰.md) 在导出时自动处理描边。使用[实验性物理融合](docs/wiki/13-原生物理底模.md)时还需安装同次导出的 `<mod-id>.bundle.native.bundle`。
 
@@ -62,7 +62,7 @@ blender-addon\
 
 ## 成品安装
 
-插件会导出包含 `mod.json` 和 AssetBundle 的完整 Mod 目录：
+将同次导出的成品文件放在一起。组合底模还需同名的 `.bundle.native.bundle`。作者保留 `bundle-src` 用于排查。
 
 ```text
 <mod-id>\
@@ -70,13 +70,13 @@ blender-addon\
 └─ <mod-id>.bundle
 ```
 
-将它放入：
+每个 MOD 单独放在以下目录中。
 
 ```text
 <游戏目录>\gakumas-mod\mods\<mod-id>\
 ```
 
-成品由独立的 [Gakumas Mod Runtime](https://github.com/chihya72/gakumas-mod-runtime/releases) 加载和管理。
+成品由独立的 [Gakumas Mod Runtime](https://github.com/chihya72/gakumas-mod-runtime/releases) 加载。从 DMM 启动后，在主页菜单打开「MOD 管理」。详见[安装和切换](docs/wiki/1-安装与资源.md)。
 
 ## 使用边界
 
