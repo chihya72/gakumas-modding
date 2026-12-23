@@ -13,6 +13,8 @@ on:
   push:
     tags:
       - "v*"
+      # RC packages are uploaded as GitHub prereleases separately.
+      - "!v*-rc.*"
 
 permissions:
   contents: write
