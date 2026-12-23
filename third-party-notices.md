@@ -1,9 +1,11 @@
 # Third-party notices
 
-本仓库自有代码以 [GPL-3.0](LICENSE) 发布。正式 toolkit zip 在根目录附带 `LICENSE` 和本文件，
-并在 `3dmigoto_gkms/` 附带修改补丁说明。选 GPL-3.0 不是偏好问题：仓库内再分发的
-`3dmigoto_gkms/d3d11.dll` 是 GPL-3.0 项目 3DMigoto 的修改版二进制，其许可要求整体以
-同一许可分发。
+本仓库自有代码以 [GPL-3.0](LICENSE) 发布。工具包根目录附带 `LICENSE` 和本文件。
+
+## 1.10.0 RC4 完整插件
+
+插件在 `gakumas_mi/vendor/` 内置 UnityPy、Pillow 及其依赖。各组件保留上游包内的许可证，详见对应的 `.dist-info` 目录。
+本次公开测试包不含 3DMigoto、ShaderFixes 或下列抓帧 DLL。相关说明仅适用于源码仓库和旧工具包。
 
 ## 仓库内再分发的二进制
 
@@ -34,7 +36,7 @@ GPL-3.0 要求随二进制提供对应的完整源码。本仓库的 `d3d11.dll`
 - `3dmigoto_gkms/FLIP-RESIZE-PATCH.md`；
 - 与本文件所列固定上游版本相匹配的第三方二进制。
 
-## 发布包在构建时取用、不入库的二进制
+## 旧版抓帧工具包使用的二进制
 
 由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在 CI 上从上游
 Release 下载后打进 `gakumas-mod-toolkit-<版本>.zip`，本仓库不提交这两个文件：
@@ -60,7 +62,6 @@ Release 下载后打进 `gakumas-mod-toolkit-<版本>.zip`，本仓库不提交�
 |---|---|
 | AssetStudio (CLI) | 从游戏包导出 `Geo_*.json` 与贴图；由作者本机安装，路径经 `--assetstudio` 传入 |
 | Blender 4.2 LTS / 4.5 LTS | 插件宿主 |
-| UnityPy | `tools/patch_unity_bundle.py` 的 bundle 补丁依赖，由作者自行 `pip install` |
 
 ## 同级仓库
 

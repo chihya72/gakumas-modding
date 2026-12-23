@@ -201,6 +201,9 @@ def package(output: Path | None = None, include_body_lib: bool = False,
         # 上一次 --with-unitypy 留在盘上的残留不能悄悄混进"纯代码版"的 zip。
         if vendor_python:
             for path in _iter_glob(vendor_dir):
+                # pip command launchers embed the build machine's Python path.
+                if path.relative_to(vendor_dir).parts[0].lower() in {"bin", "scripts"}:
+                    continue
                 _add(path, Path("gakumas_mi") / "vendor" / path.relative_to(vendor_dir))
         elif vendor_dir.is_dir():
             print(f"提示：{vendor_dir} 是上次 --with-unitypy 的残留，这次没打进 zip")

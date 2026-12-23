@@ -1,0 +1,14 @@
+GakumasMI 1.10.0 RC4 · Windows x64 公开测试版
+
+1. 使用 Blender 4.2 或 4.5。在「编辑 → 偏好设置 → 插件 → 从磁盘安装」选择
+   blender-addon 下的 gakumas_mi-1.10.0-rc.4.zip，保持内层 ZIP 不解压。启用插件。
+2. 在 3D 视图按 N，打开 GakumasMI。在「1 目标」选择直接包含 templates 的
+   libraries 根目录，点「重新扫描」。资源库另行下载，见下方手册。
+3. 选择身体或发型，按角色、名称或编号查找，点「从资源库导入目标参照」。
+   按模型、材质、骨架、导出的顺序制作。完整插件内置打包器，无需抓帧、Unity 编辑器或外部 Python。
+4. 要在游戏里验证，请另装 Runtime 1.3.0 RC5。普通成品安装 mod.json 和主 .bundle。
+   原生物理融合在本候选版为实验性功能，另需同次导出的 .bundle.native.bundle。
+
+使用手册与资源库入口  https://github.com/chihya72/gakumas-modding/wiki
+Runtime  https://github.com/chihya72/gakumas-mod-runtime/releases/tag/v1.3.0-rc.5
+保留 LICENSE 和 third-party-notices.md。升级前另存工程并保留旧成品。
